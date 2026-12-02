@@ -1,0 +1,619 @@
+# 1단계: 코너 코칭 MVP 구현 계획
+
+> **에이전트 작업자용:** 이 계획은 작업(Task) 단위로 구현한다. 작업 1개 = 이슈 1개 = worktree 1개 = PR 1개. 단계는 체크박스(`- [ ]`)로 추적한다. 각 작업의 Interfaces 블록이 이웃 작업과의 약속이다. 이름과 타입을 바꾸지 말 것.
+
+**Goal:** 녹화(`.ibt`)나 실시간 iRacing 텔레메트리에서 코너별 손실을 계산하고, 직선 구간에서만 랩당 1~2마디 한국어/영어 음성 코칭을 재생한다.
+
+**Architecture:** `telemetry`(입력) → `analysis`(랩·코너·비교·코칭 선택, 순수 함수) → `Message`(계약) → `speech`(템플릿·숫자 읽기·음성 팩·스케줄러) → 오디오. `engine`이 이들을 묶고, 같은 엔진이 `replay`(녹화)와 `run`(실시간)을 모두 처리한다.
+
+**Tech Stack:** Python 3.12, uv, ruff, pyright, pytest, GitHub Actions(Ubuntu+Windows). 의존성: pyirsdk(MIT), numpy(BSD), scipy(BSD), PyYAML(MIT), sounddevice(MIT).
+
+**Spec:** `docs/design.md`
+
+## Global Constraints
+
+- Python `>=3.12,<3.13`. 패키지 이름·CLI 명령·import 이름은 모두 `pitbuddy`.
+- 새 의존성은 GPL-3.0 호환 라이선스만. 가능하면 MIT/BSD/Apache. PR 본문에 새 의존성과 라이선스를 적는다.
+- `pitbuddy.telemetry`는 pitbuddy의 다른 하위 패키지를 import하지 않는다(테스트로 강제, Task 2).
+- `analysis`는 오디오·파일·시간(sleep)을 모른다. 같은 입력에 같은 결과(결정론).
+- 숫자 읽기: 시간(`*_s`) 소수 둘째 자리, 거리(`*_m`)·속도(`*_kmh`)·코너 번호는 정수.
+- 브레이크를 늦추라는 조언 거리 = `min(레퍼런스와의 차이, 10m)`. 상수 `MAX_BRAKE_ADVICE_M = 10`은 `analysis/coach.py`에 둔다.
+- 코칭 메시지는 랩당 최대 2개(설정 1 또는 2).
+- 원본 `.ibt`, API 키는 커밋 금지. fixture는 Task 11의 `fixture cut`으로 만든 `.npz`만.
+- PR 본문에는 변경 요약만 쓴다. AI 생성 표기, 머지 경위 메모 금지. 커밋 메시지는 `feat:`/`fix:`/`docs:`/`test:`/`chore:` 접두어 + 한국어 요약.
+- 단위: 내부 계산은 SI(m, m/s, s). km/h 변환은 메시지 파라미터 만들 때만.
+
+## Review Focus
+
+1. **아직 유효 랩이 없는 세션**(아웃랩, 첫 랩만 있음): 레퍼런스가 없으므로 아무 말도 하지 않고 크래시하지 않는다. → Task 5, Task 6 테스트
+2. **출발선(S/F)을 가로지르는 구간**: 말해도 되는 구간이 0.95→0.04처럼 감싸 넘어가거나, 코너가 출발선에 걸쳐도 동작한다. → Task 4, Task 9 테스트
+3. **변수가 빠진 녹화 파일**(`PlayerTrackSurface`, 사고 카운트 없음): 유효 랩 판정은 해당 규칙만 건너뛰고 계속한다. → Task 3 테스트
+4. **랩 번호가 튀는 경우**(리셋, 견인, 피트 복귀로 Lap이 2 이상 증가하거나 감소): 그 랩은 무효, 이후 정상 진행. → Task 3 테스트
+5. **음성 팩에 조각이 빠진 경우**(사용자 커스텀 팩 일부만 등록): 기본 팩 조각으로 대체하고, 그것도 없으면 그 메시지만 건너뛰고 경고 로그. 주행 중 크래시 금지. → Task 8 테스트
+
+---
+
+## 파일 구조
+
+```
+pyproject.toml, uv.lock, AGENTS.md, CLAUDE.md, .github/workflows/ci.yml
+src/pitbuddy/
+  __init__.py            __version__
+  cli.py                 argparse 하위 명령: analyze, replay, run, voices build, fixture cut
+  messages.py            Message, Priority (계약 2)
+  geometry.py            CornerSpan, SpeakZone, pct_in_span (analysis·speech 공용)
+  engine.py              Engine: 소스 → 분석 → 스케줄러 → 플레이어, Clock
+  telemetry/             (계약 1) 다른 pitbuddy 모듈 import 금지
+    frame.py             Frame, SessionInfo
+    source.py            TelemetrySource Protocol
+    npz.py               NpzSource, write_npz (fixture/녹화 형식)
+    ibt.py               IbtSource (pyirsdk IBT)
+    live.py              LiveSource (pyirsdk IRSDK)
+  analysis/
+    laps.py              Lap, LapSplitter
+    corners.py           CornerSpan, SpeakZone, segment_corners, derive_speak_zones
+    track.py             TrackFile, load_track_file, find_track_file
+    compare.py           CornerMetrics, CornerDelta, measure_corner, compare_laps
+    coach.py             Coach (메시지 선택 정책)
+  speech/
+    numbers.py           read_number_ko, read_number_en
+    templates.py         Templates, render → list[str] 조각
+    voicepack.py         VoicePack, build_voice_pack, SystemTTS
+    scheduler.py         Scheduler
+    player.py            Player Protocol, SoundDevicePlayer, LogPlayer
+  data/
+    templates/ko.yaml, en.yaml
+    tracks/              트랙 파일 (Task 11)
+tests/
+  synthetic.py           합성 트랙·랩 생성기 (테스트 전용)
+  test_*.py
+fixtures/                .npz 실제 데이터 (Task 11)
+```
+
+## 작업 순서와 병렬화
+
+```
+T1 → T2 ─┬→ T3 → T4 → T5 → T6 ─┐
+         └→ T7 → T8 → T9 ───────┴→ T10 → T11(사용자 .ibt 필요) → T12(Windows)
+```
+T2 이후 `analysis` 줄(T3~T6)과 `speech` 줄(T7~T9)은 서로 모른 채 병렬로 진행할 수 있다.
+
+---
+
+### Task 1: 프로젝트 초기화, CI, 에이전트 지침
+
+**Files:**
+- Create: `pyproject.toml`, `uv.lock`, `src/pitbuddy/__init__.py`, `src/pitbuddy/cli.py`, `tests/test_cli.py`, `.github/workflows/ci.yml`, `AGENTS.md`, `CLAUDE.md`
+
+**Interfaces:**
+- Produces: `pitbuddy.__version__: str = "0.1.0"`, `pitbuddy.cli.main(argv: list[str] | None = None) -> int`, 콘솔 스크립트 `pitbuddy = "pitbuddy.cli:main"`. 검증 명령 4개(아래 Step 5).
+
+- [ ] **Step 1: uv 설치 확인** — `uv --version`이 없으면 `brew install uv`. Python은 `uv python install 3.12`.
+- [ ] **Step 2: 실패하는 테스트**
+
+```python
+def test_version_flag(capsys):
+    assert main(["--version"]) == 0
+    assert capsys.readouterr().out.strip() == "pitbuddy 0.1.0"
+```
+
+- [ ] **Step 3: 구현** — `uv init --package --name pitbuddy`, src 레이아웃, hatchling 빌드. dev 의존성: pytest, ruff, pyright. ruff 규칙 `E,F,I,UP,B,SIM`, line-length 100. pyright `strict`는 `src/`만.
+- [ ] **Step 4: CI** — `.github/workflows/ci.yml`: push·PR에서 `ubuntu-latest`, `windows-latest` 매트릭스로 Step 5의 4개 명령 실행. `astral-sh/setup-uv` 사용.
+- [ ] **Step 5: 검증** — 모두 통과해야 함:
+  `uv run ruff check .` / `uv run ruff format --check .` / `uv run pyright` / `uv run pytest`
+- [ ] **Step 6: 지침 작성**
+  - `CLAUDE.md`: `@AGENTS.md` 한 줄.
+  - `AGENTS.md`(한 화면): 목적 한 줄과 `docs/design.md` 링크, Step 5의 명령(실제로 돌려 본 것만), 폴더 구조(위 파일 구조 요약), 규칙(Global Constraints 요약, 작업 1개=이슈 1개=worktree 1개=PR 1개, worktree 위치 `.claude/worktrees/<주제>`, 교차 리뷰 후 리드 머지, 테스트 없는 동작 변경 금지, 문서와 코드 정합성).
+- [ ] **Step 7: Commit** — `chore: 프로젝트 초기화와 CI, 에이전트 지침 추가`. PR을 올려 CI가 두 OS에서 녹색인지 확인한다.
+
+---
+
+### Task 2: 계약 — 텔레메트리 프레임·소스·메시지, npz 형식, 합성 데이터
+
+**Files:**
+- Create: `src/pitbuddy/telemetry/{__init__,frame,source,npz}.py`, `src/pitbuddy/messages.py`, `src/pitbuddy/geometry.py`, `tests/test_geometry.py`, `tests/synthetic.py`, `tests/test_npz.py`, `tests/test_boundaries.py`
+
+**Interfaces (Produces):**
+
+```python
+# telemetry/frame.py
+@dataclass(frozen=True, slots=True)
+class SessionInfo:
+    track_id: int; track_name: str; track_config: str
+    track_length_m: float; car_name: str
+
+@dataclass(frozen=True, slots=True)
+class Frame:
+    session_time: float      # s
+    lap: int
+    lap_dist: float          # m
+    lap_dist_pct: float      # 0..1
+    speed: float             # m/s
+    throttle: float          # 0..1
+    brake: float             # 0..1
+    steering: float          # rad
+    gear: int
+    fuel_level: float        # L
+    on_pit_road: bool
+    track_surface: int | None = None   # irsdk_TrkLoc, 3=OnTrack, 0=OffTrack
+    incidents: int | None = None
+    car_left_right: int | None = None  # 실시간 전용 (2단계)
+
+# telemetry/source.py
+class TelemetrySource(Protocol):
+    @property
+    def session(self) -> SessionInfo: ...
+    def frames(self) -> Iterator[Frame]: ...   # 60Hz, 시간순. 끝나면 종료
+    @property
+    def realtime(self) -> bool: ...            # 실시간 소스면 True
+
+# telemetry/npz.py
+def write_npz(path: Path, session: SessionInfo, frames: Iterable[Frame]) -> None
+class NpzSource:  # TelemetrySource 구현, realtime=False
+    def __init__(self, path: Path) -> None
+
+# messages.py
+class Priority(IntEnum): URGENT = 0; STRATEGY = 1; COACHING = 2; INFO = 3
+
+@dataclass(frozen=True, slots=True)
+class Message:
+    template_id: str                  # 예: "coach.brake_early"
+    params: Mapping[str, int | float] # 이름 접미사로 읽는 법 결정(_s, _m, _kmh)
+    priority: Priority
+    strength: Literal["light", "strong"]
+    created_at: float                 # session_time
+    expires_at: float                 # session_time
+    corner_start_pct: float | None = None  # 이 코너 진입 전 구간에서만 말함
+
+# geometry.py
+@dataclass(frozen=True)
+class CornerSpan: number: int; start_pct: float; end_pct: float   # end<start 이면 S/F를 가로지름
+@dataclass(frozen=True)
+class SpeakZone: start_pct: float; end_pct: float
+def pct_in_span(pct: float, start: float, end: float) -> bool      # S/F 감싸기 처리
+def pct_distance(from_pct: float, to_pct: float) -> float          # 앞으로 진행 방향 거리(0..1), 감싸기 처리
+
+# tests/synthetic.py — 합성 트랙(길이 3000m, 코너 3개)
+CORNERS = [(0.20, 0.30), (0.50, 0.60), (0.80, 0.88)]   # (시작 pct, 끝 pct)
+def synthetic_session() -> SessionInfo   # track_id=999999
+def synthetic_lap(lap: int, t0: float, *, brake_shift_m: dict[int, float] | None = None,
+                  min_speed_delta_kmh: dict[int, float] | None = None,
+                  off_track: bool = False, pit: bool = False) -> list[Frame]
+def synthetic_session_frames(laps: list[dict]) -> list[Frame]  # 각 dict는 synthetic_lap 키워드
+```
+
+합성 랩 규칙: 직선 속도 250km/h, 각 코너 정점 속도 90/120/150km/h. 각 코너 시작 pct에서 브레이크 1.0, 정점까지 감속, 정점 이후 끝 pct까지 스로틀 1.0으로 가속. `brake_shift_m[c] = -12`면 코너 c의 브레이크를 12m 일찍 시작한다(코너 번호 1부터). 시간은 속도를 적분해 계산하므로 브레이크를 일찍 밟으면 실제로 시간이 늘어난다.
+
+- [ ] **Step 1: 실패하는 테스트**
+
+```python
+def test_npz_roundtrip(tmp_path):
+    frames = synthetic_session_frames([{}, {}])
+    write_npz(tmp_path / "s.npz", synthetic_session(), frames)
+    src = NpzSource(tmp_path / "s.npz")
+    assert src.session == synthetic_session()
+    assert list(src.frames()) == frames
+    assert src.realtime is False
+
+def test_synthetic_brake_shift_costs_time():
+    base = synthetic_lap(1, 0.0); early = synthetic_lap(1, 0.0, brake_shift_m={1: -12})
+    assert early[-1].session_time - base[-1].session_time > 0.05
+
+def test_pct_in_span_wraps():
+    assert pct_in_span(0.98, 0.95, 0.04) and pct_in_span(0.02, 0.95, 0.04) and not pct_in_span(0.5, 0.95, 0.04)
+def test_pct_distance_wraps():
+    assert pct_distance(0.97, 0.03) == pytest.approx(0.06)
+
+def test_telemetry_imports_nothing_else():
+    # src/pitbuddy/telemetry/*.py 를 ast로 파싱해 "pitbuddy." import가 telemetry 밖을 가리키면 실패
+    ...
+```
+
+- [ ] **Step 2: 실패 확인** — `uv run pytest tests/test_npz.py tests/test_geometry.py tests/test_boundaries.py -v`
+- [ ] **Step 3: 구현** — npz는 Frame 필드별 배열 + `session` JSON 문자열. `None` 열은 저장하지 않고 읽을 때 `None`.
+- [ ] **Step 4: 통과 확인** 후 **Commit** `feat: 텔레메트리·메시지 계약과 npz 형식 추가`
+
+---
+
+### Task 3: 랩 분할과 유효 랩 판정
+
+**Files:** Create `src/pitbuddy/analysis/{__init__,laps}.py`, `tests/test_laps.py`
+
+**Interfaces:**
+- Consumes: `Frame` (T2)
+- Produces:
+
+```python
+@dataclass(frozen=True)
+class Lap:
+    number: int
+    frames: tuple[Frame, ...]
+    lap_time: float              # 마지막 프레임 - 첫 프레임 session_time
+    valid: bool
+    invalid_reason: str | None   # "first", "pit", "off_track", "incident", "incomplete", "lap_jump"
+
+class LapSplitter:
+    def feed(self, frame: Frame) -> Lap | None   # 랩이 끝나는 프레임에서 완성된 Lap 반환
+```
+
+무효 규칙(순서대로 첫 사유 기록): 소스의 첫 랩 → `first` / `on_pit_road`가 한 번이라도 True → `pit` / `track_surface == 0` → `off_track` / `incidents` 증가 → `incident` / 랩 커버리지(`lap_dist_pct` 최댓값−최솟값) < 0.97 → `incomplete` / 직전 랩 번호+1이 아님 → `lap_jump`. `track_surface`나 `incidents`가 `None`이면 그 규칙만 건너뛴다.
+
+- [ ] **Step 1: 실패하는 테스트** (합성 데이터 사용)
+
+```python
+def test_first_lap_invalid_rest_valid():       # 랩 3개 → [first, valid, valid]
+def test_off_track_lap_invalid():              # off_track=True 랩 → "off_track"
+def test_pit_lap_invalid():                    # pit=True → "pit"
+def test_missing_surface_skips_rule():         # track_surface=None 프레임 → valid
+def test_lap_jump_invalid_then_recovers():     # 랩 번호 2→4 → 4는 "lap_jump", 5는 valid
+```
+
+- [ ] **Step 2~4:** 실패 확인 → 구현 → `uv run pytest tests/test_laps.py -v` 통과
+- [ ] **Step 5: Commit** `feat: 랩 분할과 유효 랩 판정`
+
+---
+
+### Task 4: 코너 분할, 말해도 되는 구간, 트랙 파일
+
+**Files:** Create `src/pitbuddy/analysis/{corners,track}.py`, `tests/test_corners.py`, `tests/test_track.py`
+
+**Interfaces:**
+- Consumes: `Lap`, `SessionInfo`, `CornerSpan`, `SpeakZone`, `pct_in_span` (T2 `geometry`)
+- Produces:
+
+```python
+def segment_corners(lap: Lap) -> list[CornerSpan]
+def derive_speak_zones(lap: Lap, corners: list[CornerSpan]) -> list[SpeakZone]
+
+@dataclass(frozen=True)
+class TrackFile:
+    track_id: int; config: str; name: str
+    corners: list[CornerSpan]; speak_zones: list[SpeakZone]
+def load_track_file(path: Path) -> TrackFile
+def find_track_file(session: SessionInfo, dirs: list[Path]) -> TrackFile | None   # track_id+config 일치
+```
+
+`segment_corners` 알고리즘: 속도를 1m 간격으로 재표본화하고 15m 이동평균 → `scipy.signal.find_peaks(-speed, prominence=8/3.6)`로 극소점 → 각 극소점의 코너는 직전 속도 극대점부터 다음 속도 극대점까지. 번호는 lap_dist 순서대로 1부터. 극소점이 없으면 빈 리스트.
+
+`derive_speak_zones`: 코너 구간 밖에서 `throttle >= 0.98`이고 `brake == 0`이 연속 2.0초 이상인 구간. 트랙 파일이 있으면 파일 값이 우선한다(엔진에서 처리, T10).
+
+트랙 파일 YAML:
+
+```yaml
+track_id: 999999
+config: ""
+name: Synthetic
+corners:
+  - {number: 1, start_pct: 0.20, end_pct: 0.30}
+speak_zones:
+  - {start_pct: 0.92, end_pct: 0.15}
+```
+
+- [ ] **Step 1: 실패하는 테스트**
+
+```python
+def test_segments_three_synthetic_corners():   # 3개, 각 극소점이 CORNERS 구간 안
+def test_straight_only_lap_has_no_corners():   # 코너 없는 합성 랩(오벌 흉내) → []
+def test_speak_zones_avoid_corners():          # 모든 zone이 어떤 코너와도 겹치지 않음
+def test_corner_across_sf_line():              # 출발선에 걸친 코너(시작 0.97, 끝 0.03)를 가진 합성 랩 → 하나의 CornerSpan(end<start)
+def test_find_track_file_by_id(tmp_path):      # 위 YAML 저장 → 찾음 / 다른 id → None
+```
+
+- [ ] **Step 2~4:** 실패 확인 → 구현 → 통과
+- [ ] **Step 5: Commit** `feat: 코너 자동 분할, 발화 구간, 트랙 파일`
+
+---
+
+### Task 5: 코너 비교
+
+**Files:** Create `src/pitbuddy/analysis/compare.py`, `tests/test_compare.py`
+
+**Interfaces:**
+- Consumes: `Lap`, `CornerSpan`
+- Produces:
+
+```python
+@dataclass(frozen=True)
+class CornerMetrics:
+    brake_dist: float | None     # 구간 안 첫 brake>=0.10 지점의 lap_dist(m)
+    min_speed: float             # m/s
+    throttle_dist: float | None  # 최저속 이후 첫 throttle>=0.90 지점(m)
+    time_in_span: float          # 구간 경계 시각을 lap_dist로 선형 보간해 계산(s)
+
+@dataclass(frozen=True)
+class CornerDelta:
+    corner: int
+    brake_m: float | None        # lap - ref. 음수 = 일찍 밟음
+    min_speed_kmh: float         # lap - ref
+    throttle_m: float | None     # lap - ref. 양수 = 늦게 밟음
+    loss_s: float                # lap - ref. 양수 = 잃음
+
+def measure_corner(lap: Lap, span: CornerSpan, track_length_m: float) -> CornerMetrics
+def compare_laps(lap: Lap, ref: Lap, corners: list[CornerSpan], track_length_m: float) -> list[CornerDelta]
+```
+
+- [ ] **Step 1: 실패하는 테스트**
+
+```python
+def test_brake_early_detected():
+    # ref = 기본 랩, lap = brake_shift_m={2: -12}
+    d = compare_laps(lap, ref, corners, 3000)[1]
+    assert d.corner == 2 and d.brake_m == pytest.approx(-12, abs=2) and d.loss_s > 0.05
+def test_identical_laps_zero_delta():          # 모든 loss_s ≈ 0 (abs 0.005)
+def test_min_speed_delta():                    # min_speed_delta_kmh={3: -5} → min_speed_kmh ≈ -5 (abs 1)
+def test_no_brake_corner_returns_none():       # 브레이크 없는 구간 → brake_m is None
+```
+
+- [ ] **Step 2~4:** 실패 확인 → 구현 → 통과
+- [ ] **Step 5: Commit** `feat: 코너별 레퍼런스 비교`
+
+---
+
+### Task 6: 코칭 메시지 선택과 `pitbuddy analyze`
+
+**Files:** Create `src/pitbuddy/analysis/coach.py`, `tests/test_coach.py`, `tests/test_analyze_cli.py`; Modify `src/pitbuddy/cli.py`
+
+**Interfaces:**
+- Consumes: `Lap`, `CornerSpan`, `CornerDelta`, `compare_laps`, `Message`, `Priority`
+- Produces:
+
+```python
+MAX_BRAKE_ADVICE_M = 10
+class Coach:
+    def __init__(self, corners: list[CornerSpan], track_length_m: float, max_per_lap: int = 2) -> None
+    def on_lap(self, lap: Lap) -> list[Message]   # 레퍼런스 갱신 포함
+    @property
+    def reference(self) -> Lap | None
+```
+
+정책 (순서대로):
+1. 무효 랩 → `[]`. 레퍼런스 없음 → 이 랩이 레퍼런스가 되고 `[]`.
+2. 이 랩이 레퍼런스보다 빠르면 → 레퍼런스 교체, `[]` (칭찬 여부는 미정).
+3. `loss_s >= 0.05`인 코너만 후보. 각 후보의 유형:
+   `brake_m <= -5` → `coach.brake_early` / `brake_m >= 5` → `coach.brake_late` / `min_speed_kmh <= -3` → `coach.min_speed_low` / `throttle_m >= 10` → `coach.throttle_late` / 그 외 → `coach.time_loss`
+4. 강도: 같은 (코너, 유형)이 최근 유효 랩 3개 중 2개 이상(이번 포함)이면 `strong`, 아니면 `light`.
+5. 반복 억제: 같은 (코너, 유형)을 직전 2개 유효 랩에서 연속으로 말했다면 이번엔 건너뛴다.
+6. `loss_s` 큰 순으로 `max_per_lap`개.
+7. params: `corner`, `loss_s`(round 2), `distance_m`(brake: `min(abs(brake_m), MAX_BRAKE_ADVICE_M)` round 0, int), `speed_kmh`(abs, int). `priority=COACHING`, `expires_at = created_at + 2 * lap_time`, `corner_start_pct = span.start_pct`.
+
+`pitbuddy analyze <file.npz|file.ibt> [--track-dir DIR]`: 랩마다 한 줄(번호, 랩타임, valid/사유)과 유효 랩의 코너별 델타 표, 그리고 그 랩에서 선택된 메시지의 template_id와 params를 출력. `.ibt` 지원은 T11 이후 활성화(그 전엔 "ibt 미지원" 오류 코드 2).
+
+- [ ] **Step 1: 실패하는 테스트**
+
+```python
+def test_no_reference_no_messages():           # 첫 유효 랩 → [] 그리고 reference 설정
+def test_single_mistake_is_light():            # ref, 그다음 brake_shift {2:-12} 한 번 → light, brake_early, distance_m == 10
+def test_repeated_mistake_is_strong():         # 같은 실수 2랩 → 두 번째는 strong
+def test_repeat_suppressed_on_third():         # 같은 실수 3랩 연속 → 세 번째 랩엔 그 메시지 없음
+def test_max_two_per_lap():                    # 세 코너 모두 실수 → 2개, loss 큰 순
+def test_brake_advice_capped():                # brake_shift {1:-30} → distance_m == 10
+def test_invalid_lap_silent():                 # off_track 랩 → []
+def test_analyze_cli_runs(tmp_path, capsys):   # 합성 npz → 종료코드 0, 출력에 "coach.brake_early"
+def test_analyze_only_out_lap(tmp_path):       # 랩 1개짜리 파일 → 종료코드 0, 메시지 없음
+```
+
+- [ ] **Step 2~4:** 실패 확인 → 구현 → 통과
+- [ ] **Step 5: Commit** `feat: 코칭 메시지 선택과 analyze 명령`
+
+---
+
+### Task 7: 숫자 읽기와 템플릿
+
+**Files:** Create `src/pitbuddy/speech/{__init__,numbers,templates}.py`, `src/pitbuddy/data/templates/{ko,en}.yaml`, `tests/test_numbers.py`, `tests/test_templates.py`
+
+**Interfaces:**
+- Consumes: `Message`
+- Produces:
+
+```python
+def read_number_ko(value: float, *, style: Literal["sino", "native"] = "sino", decimals: int = 0) -> list[str]
+def read_number_en(value: float, *, decimals: int = 0) -> list[str]
+
+class Templates:
+    @classmethod
+    def load(cls, lang: Literal["ko", "en"], path: Path | None = None) -> "Templates"
+    def render(self, msg: Message, variant: Literal["full", "short"] = "full") -> list[str]
+    # 반환: 재생할 조각 목록. 문장 조각은 그대로, 숫자는 단어별 조각.
+    def has_short(self, template_id: str) -> bool
+```
+
+읽기 규칙:
+- 한국어 한자어: 영 일 이 삼 사 오 육 칠 팔 구 / 십 백 천, 십·백·천 앞의 "일" 생략(10→["십"], 115→["백","십","오"]). 소수: 정수부 + "점" + 소수 자릿수별 숫자, 끝의 0 제거(0.30→["영","점","삼"]). 0~9999만 지원, 넘으면 ValueError.
+- 한국어 고유어(수 세기, 1~99): 한 두 세 네 다섯 여섯 일곱 여덟 아홉 / 열 스물 서른 마흔 쉰 예순 일흔 여든 아흔, 20은 "스무". 그 외 값은 한자어로 대체.
+- 영어: "zero".."nine", "ten".."nineteen", "twenty".."ninety", "hundred", "thousand", 소수는 "point" + 자릿수별.
+- 파라미터 이름 접미사로 소수 자릿수 결정: `_s` → 2, 그 외 → 0.
+
+템플릿 YAML 형식 (자리표시자 `{name}` 또는 `{name:native}`):
+
+```yaml
+coach.brake_early:
+  strong: "{corner}번 코너, 브레이크 너무 일러. {loss_s}초 잃었어. {distance_m}미터 더 들어가 봐."
+  light: "{corner}번 코너, 브레이크 조금 일렀어. {distance_m}미터 늦춰 봐."
+  short: "{corner}번, 브레이크 {distance_m}미터 늦게."
+```
+
+ko/en 모두 T6의 5개 template_id에 대해 `strong`, `light`, `short`를 둔다. `render`의 문장 조각은 공백 정리된 리터럴 그대로(예: `"번 코너, 브레이크 너무 일러."`).
+
+- [ ] **Step 1: 실패하는 테스트**
+
+```python
+@pytest.mark.parametrize("v,exp", [(0.31, ["영","점","삼","일"]), (10, ["십"]), (115, ["백","십","오"]),
+                                   (1.24, ["일","점","이","사"]), (0.30, ["영","점","삼"])])
+def test_ko_sino(v, exp): assert read_number_ko(v, decimals=2) == exp
+def test_ko_native(): assert read_number_ko(3, style="native") == ["세"]; assert read_number_ko(20, style="native") == ["스무"]
+def test_en(): assert read_number_en(0.31, decimals=2) == ["zero","point","three","one"]
+def test_render_ko_brake_early():
+    m = Message("coach.brake_early", {"corner": 3, "loss_s": 0.31, "distance_m": 10}, Priority.COACHING, "strong", 0, 100)
+    assert Templates.load("ko").render(m) == ["삼","번 코너, 브레이크 너무 일러.","영","점","삼","일","초 잃었어.","십","미터 더 들어가 봐."]
+def test_all_templates_have_all_variants():    # ko, en 각각 5개 id × 3개 변형
+```
+
+- [ ] **Step 2~4:** 실패 확인 → 구현 → 통과
+- [ ] **Step 5: Commit** `feat: 한/영 숫자 읽기와 대사 템플릿`
+
+---
+
+### Task 8: 음성 팩
+
+**Files:** Create `src/pitbuddy/speech/voicepack.py`, `tests/test_voicepack.py`; Modify `src/pitbuddy/cli.py`
+
+**Interfaces:**
+- Consumes: `Templates`
+- Produces:
+
+```python
+SAMPLE_RATE = 24000   # 모든 조각은 mono 16-bit 24kHz WAV로 정규화
+GAP_S = 0.05          # 조각 사이 무음
+
+def clip_key(text: str) -> str          # 파일명: 공백→_, 파일 시스템 금지 문자 제거, 너무 길면 sha1 앞 12자
+class VoicePack:
+    def __init__(self, dirs: list[Path]) -> None   # 앞 폴더 우선(사용자 커스텀 → 기본)
+    def assemble(self, pieces: list[str]) -> np.ndarray | None   # 하나라도 없으면 None + 경고 로그
+    def duration(self, pieces: list[str]) -> float | None
+
+class SystemTTS(Protocol):
+    def synth(self, text: str, out: Path, lang: str) -> None
+def system_tts() -> SystemTTS   # macOS: `say -v Yuna|Samantha -o x.aiff` 후 변환, Windows: PowerShell System.Speech
+def build_voice_pack(templates: Templates, out_dir: Path, tts: SystemTTS) -> int  # 모든 조각 생성, 개수 반환
+```
+
+`pitbuddy voices build --lang ko --out DIR`: 모든 템플릿의 문장 조각 + 숫자 단어 조각 전체를 생성. 사용자 커스텀은 `clip_key` 이름의 WAV를 다른 폴더에 넣고 그 폴더를 앞에 두면 된다.
+
+- [ ] **Step 1: 실패하는 테스트** (TTS는 가짜 구현: 글자 수 × 0.1초 길이의 무음 WAV를 쓰는 `FakeTTS`)
+
+```python
+def test_build_then_assemble(tmp_path):        # build 후 render 결과 assemble → 길이 = Σ조각 + GAP_S*(n-1)
+def test_custom_dir_overrides(tmp_path):       # 같은 key가 앞 폴더에 있으면 그 파일 사용
+def test_missing_clip_falls_back(tmp_path):    # 앞 폴더에 없으면 뒤 폴더 것
+def test_missing_everywhere_returns_none(tmp_path, caplog):  # None, 경고 로그, 예외 없음
+def test_clip_key_safe():                      # clip_key('번 코너, 브레이크?') 에 / \ : * ? " < > | 없음
+```
+
+- [ ] **Step 2~4:** 실패 확인 → 구현 → 통과. 실제 `say`/PowerShell 호출 테스트는 `@pytest.mark.skipif`로 해당 OS에서만.
+- [ ] **Step 5: Commit** `feat: 음성 팩 생성과 조각 조립`
+
+---
+
+### Task 9: 발화 스케줄러
+
+**Files:** Create `src/pitbuddy/speech/scheduler.py`, `tests/test_scheduler.py`
+
+**Interfaces:**
+- Consumes: `Message`, `Frame`, `SpeakZone`, `pct_in_span`, `pct_distance` (T2 `geometry`), `Templates`, `VoicePack`
+- Produces:
+
+```python
+@dataclass(frozen=True)
+class Utterance: message: Message; pieces: list[str]; duration: float
+
+class Scheduler:
+    def __init__(self, zones: list[SpeakZone], templates: Templates, pack: VoicePack,
+                 track_length_m: float) -> None
+    def submit(self, msgs: list[Message]) -> None
+    def tick(self, frame: Frame, busy: bool) -> Utterance | None   # 지금 말할 것 하나 또는 None
+```
+
+규칙:
+1. `busy`(재생 중)면 None. 현재 위치가 어떤 zone 안도 아니면 None.
+2. 남은 zone 시간 = (zone 끝까지 남은 거리 m) / max(speed, 10 m/s).
+3. 만료(`frame.session_time > expires_at`) 메시지 제거.
+4. 후보: 우선순위 → 생성 순. `corner_start_pct`가 있는 메시지는 **그 코너 시작 전 가장 가까운 zone 2개** 안에서만 후보.
+5. full 길이 ≤ 남은 시간이면 full, 아니면 short 길이 ≤ 남은 시간이면 short, 둘 다 안 되면 이번엔 건너뜀(대기열 유지).
+6. 조립 불가(`duration` None) 메시지는 대기열에서 제거.
+
+- [ ] **Step 1: 실패하는 테스트** (FakeTTS로 만든 팩, zone `[(0.92, 0.15), (0.35, 0.45)]`, 코너 시작 0.50)
+
+```python
+def test_silent_outside_zone():                # pct 0.25 → None
+def test_speaks_in_zone_before_corner():       # corner_start 0.50 메시지, pct 0.36 → Utterance
+def test_waits_for_zone_before_its_corner():   # corner_start 0.20 메시지, pct 0.36 → None (그 코너 앞 zone 아님 — 0.92~0.15만)
+def test_zone_wrapping_sf():                   # corner_start 0.20, pct 0.97 → Utterance
+def test_short_variant_when_full_too_long():   # 남은 시간 < full ≤ … → pieces == short 렌더
+def test_expired_dropped():                    # session_time > expires_at → None, 이후에도 안 나옴
+def test_busy_blocks():                        # busy=True → None
+```
+
+- [ ] **Step 2~4:** 실패 확인 → 구현 → 통과
+- [ ] **Step 5: Commit** `feat: 직선 구간 발화 스케줄러`
+
+---
+
+### Task 10: 엔진, 플레이어, `pitbuddy replay`, 수용 테스트
+
+**Files:** Create `src/pitbuddy/engine.py`, `src/pitbuddy/speech/player.py`, `tests/test_engine.py`; Modify `src/pitbuddy/cli.py`
+
+**Interfaces:**
+- Consumes: T2~T9 전부
+- Produces:
+
+```python
+class Player(Protocol):
+    def play(self, audio: np.ndarray, utt: Utterance, at: float) -> None   # at = session_time
+    def busy(self, now: float) -> bool
+class SoundDevicePlayer:   # sounddevice로 비동기 재생
+class LogPlayer:           # 재생 대신 (at, duration, template_id, 시작 pct) 기록, busy는 at+duration 기준
+    log: list[SpokenRecord]
+@dataclass(frozen=True)
+class SpokenRecord: at: float; duration: float; template_id: str; start_pct: float; end_pct: float; lap: int
+
+class Engine:
+    def __init__(self, source: TelemetrySource, *, lang: str, pack_dirs: list[Path],
+                 track_dirs: list[Path], player: Player, max_per_lap: int = 2,
+                 pace: bool = False) -> None    # pace=True면 session_time에 맞춰 sleep
+    def run(self) -> None
+```
+
+엔진 흐름: 트랙 파일을 찾으면 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `LapSplitter.feed` → 완성 랩을 `Coach.on_lap` → `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
+
+`pitbuddy replay FILE [--lang ko] [--voices DIR]... [--fast]`: 기본은 실시간 속도로 소리 재생. `--fast`는 sleep 없이 LogPlayer로 돌려 발화 기록 표를 출력.
+
+- [ ] **Step 1: 실패하는 수용 테스트** (합성 세션: 기준 랩 2개 + 코너 2 실수 3랩 + 코너 1·3 실수 2랩)
+
+```python
+def test_never_speaks_inside_corner():     # 모든 SpokenRecord의 [start_pct, end_pct]가 어떤 코너와도 겹치지 않음
+def test_at_most_two_coaching_per_lap():   # lap별 개수 ≤ 2
+def test_speaks_about_worst_corner():      # 코너 2 실수 랩 다음 랩의 첫 발화 params.corner == 2
+def test_replay_fast_cli(tmp_path, capsys):  # 종료코드 0, 출력에 발화 표
+```
+
+- [ ] **Step 2~4:** 실패 확인 → 구현 → 통과
+- [ ] **Step 5: 사람 확인(Mac)** — `uv run pitbuddy voices build --lang ko --out voices/ko` 후 합성 npz를 `uv run pitbuddy replay` 로 들어 본다. (리드가 실행해 녹음 대신 발화 표와 함께 사용자에게 보고)
+- [ ] **Step 6: Commit** `feat: 엔진과 replay 명령`
+
+---
+
+### Task 11: 실제 데이터 — `.ibt` 읽기, fixture, 첫 트랙 파일 ⏸ 사용자 `.ibt` 필요
+
+**선행 조건:** 사용자가 한 트랙에서 같은 차로 유효 랩 10개 이상을 기록한 `.ibt`를 준다(일부러 브레이크를 들쭉날쭉하게 밟은 랩 몇 개 포함).
+
+**Files:** Create `src/pitbuddy/telemetry/ibt.py`, `src/pitbuddy/data/tracks/<track_id>-<slug>.yaml`, `fixtures/<slug>.npz`, `tests/test_ibt.py`, `tests/test_real_fixture.py`; Modify `cli.py`
+
+**Interfaces:**
+- Produces: `class IbtSource(TelemetrySource)` with `__init__(self, path: Path)`; `pitbuddy fixture cut FILE.ibt --laps A-B -o OUT.npz`.
+
+- [ ] **Step 1: 확인** — pyirsdk `IBT`로 파일을 열어 (a) 세션 YAML 접근 방법, (b) Frame 필드에 대응하는 변수 존재 여부, (c) `CarIdx*` 변수 존재 여부를 확인하고 PR 본문에 결과를 적는다(설계 문서 미정 사항 해소). IBT가 세션 YAML을 주지 않으면 헤더의 session info offset/len으로 읽는다(파서 전체를 새로 만들지 않는다).
+- [ ] **Step 2: 구현** — `IbtSource`. SessionInfo는 `WeekendInfo.TrackID/TrackName/TrackConfigName/TrackLength`("4.91 km" 파싱), `DriverInfo.Drivers[DriverCarIdx].CarScreenName`. `fixture cut`은 이 5개 값만 남기고 이름·ID 등 나머지 세션 정보는 버린다.
+- [ ] **Step 3: 테스트** — `test_ibt.py`는 환경 변수 `PITBUDDY_IBT`가 있을 때만 실행(파일 열기, 프레임 수 > 0). `test_real_fixture.py`는 커밋된 npz로: 유효 랩 수 ≥ 5, `analyze`가 예외 없이 끝남, 같은 파일 두 번 분석 결과 동일(회귀 스냅샷은 `tests/snapshots/<slug>.json`).
+- [ ] **Step 4: 트랙 파일** — 사용자가 측정한 공식 코너 번호와 zone으로 작성. 사용자 측정 전에는 자동 분할 결과를 초안으로 만들어 사용자에게 공식 번호 대응을 확인받는다.
+- [ ] **Step 5:** fixture 크기 5MB 이하 확인 → **Commit** `feat: ibt 읽기와 첫 실제 fixture·트랙 파일`
+
+---
+
+### Task 12: 실시간 소스와 `pitbuddy run` (Windows) — 1단계 마지막
+
+**Files:** Create `src/pitbuddy/telemetry/live.py`, `tests/test_live.py`; Modify `cli.py`
+
+**Interfaces:**
+- Produces: `class LiveSource(TelemetrySource)` with `__init__(self, *, poll_hz: int = 60, wait_timeout_s: float | None = None)`, `realtime=True`. `pitbuddy run [--lang ko] [--voices DIR]...`.
+
+- [ ] **Step 1: 구현** — pyirsdk `IRSDK.startup()` 대기 → 매 틱 `freeze_var_buffer_latest()`로 Frame 생성 → 연결이 끊기면 `frames()` 종료. `run`은 `Engine(LiveSource(), player=SoundDevicePlayer(), pace=False)`.
+- [ ] **Step 2: 테스트** — Frame 변환 함수를 dict 입력으로 단위 테스트(모든 OS). 실제 연결 테스트는 `sys.platform == "win32"`이고 `PITBUDDY_LIVE=1`일 때만.
+- [ ] **Step 3: Windows 실행 방법** — Windows에서 저장소를 Git으로 받아 `uv sync` 후 `uv run pitbuddy run`. 원격 접속 방식은 이 작업 직전에 사용자와 정한다.
+- [ ] **Step 4: 사람 확인(실주행)** — 사용자 체크리스트: 코너 안에서 말하지 않는가 / 랩당 2마디 이하인가 / 지적한 코너가 체감과 맞는가 / 소리 지연이 거슬리지 않는가 / Crew Chief와 동시에 켰을 때 문제. 결과를 이슈에 기록.
+- [ ] **Step 5: Commit** `feat: 실시간 소스와 run 명령`
+
+---
+
+## 1단계 범위 밖 (하지 않음)
+
+정보 전달(연료·간격 등), 스포터 겹침 방지, 용어집(발음 사전), `record`, 설정 파일·GUI, 단위 전환(mph·ft), 엔지니어 톤, 칭찬 메시지, 정식 음성 프리셋, LLM. 모두 `docs/design.md` 로드맵 2단계 이후.
