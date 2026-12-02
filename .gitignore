@@ -1,0 +1,67 @@
+# ── Python ─────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+pip-wheel-metadata/
+
+# 가상환경
+.venv/
+venv/
+env/
+
+# 테스트·정적 분석 캐시
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyright/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# ── 배포 빌드 (PyInstaller / Nuitka) ───────────────────
+*.manifest
+*.build/
+*.dist/
+*.onefile-build/
+
+# ── 비밀 정보 (API 키는 OS 자격증명 저장소에 저장) ─────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.*
+
+# ── 텔레메트리·사용자 데이터 ───────────────────────────
+# 원본 .ibt는 용량이 크고 세션 정보에 iRacing 이름·ID가 들어 있다.
+# 테스트용 데이터는 필요한 랩만 잘라 개인정보를 지운 뒤 fixtures/에 커밋한다.
+*.ibt
+recordings/
+
+# 실행 중 생성되는 파일
+logs/
+*.log
+cache/
+tts-cache/
+
+# ── 에이전트 개인 설정 (공통 지침은 AGENTS.md로 커밋) ──
+.claude/worktrees/
+.claude/settings.local.json
+CLAUDE.local.md
+AGENTS.override.md
+
+# ── 에디터·OS ──────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
