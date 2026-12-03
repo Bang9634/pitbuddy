@@ -7,6 +7,9 @@
   순번은 자리표시자로 나뉜 구간 번호다(첫 자리표시자 앞 = 0). 비어 있는 구간은 조각을
   만들지 않지만 번호는 차지하므로, 앞쪽에 문구를 더해도 뒤 조각의 key는 그대로다.
   자리표시자가 하나도 없으면 순서 자리에 "none"을 쓴다.
+  조각 글자는 앞뒤 공백과 앞쪽 구두점을 지운다("Turn {corner}, braking" → "braking").
+  글자(한글·알파벳)가 하나도 없는 구간은 조각을 만들지 않고("{corner}." 끝의 "."),
+  숫자만 있는 구간처럼 글자 없이 다른 문자가 남으면 불러오기를 거부한다.
 숫자 조각 key: num.<단어>
 """
 
@@ -28,6 +31,26 @@ STYLES = ("sino", "native")
 
 _PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)(?::([A-Za-z]+))?\}")
 _UNSAFE_KEY = re.compile(r'[/\\:*?"<>|\s]')
+_LEADING_PUNCT = re.compile(r"^[\W_]+")  # 앞쪽의 공백·구두점(글자·숫자가 아닌 것)
+
+
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """같은 매핑 안의 중복 키를 ValueError로 거부한다(기본 로더는 뒤의 값으로 덮어씀)."""
+
+
+def _construct_unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode) -> object:
+    seen: set[object] = set()
+    for key_node, _ in node.value:
+        key = cast(object, loader.construct_object(key_node))  # pyright: ignore[reportUnknownMemberType]
+        if key in seen:
+            raise ValueError(f"중복된 키 {key!r} (줄 {key_node.start_mark.line + 1})")
+        seen.add(key)
+    return loader.construct_mapping(node)
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,11 +87,15 @@ def _compile(template_id: str, variant: str, line: str) -> _Compiled:
     for index, text in enumerate(texts):
         if "{" in text or "}" in text:
             raise ValueError(f"{template_id}.{variant}: 잘못된 중괄호 {line!r}")
-        text = text.strip()
+        text = _LEADING_PUNCT.sub("", text.strip())
+        if text and not any(ch.isalpha() for ch in text):
+            raise ValueError(f"{template_id}.{variant}: 글자가 없는 조각 {text!r} ({line!r})")
         key = f"tpl.{template_id}.{variant}.{order}.{index}"
         if _UNSAFE_KEY.search(key):
             raise ValueError(f"{key!r}: 파일 이름으로 쓸 수 없는 글자가 있음")
         segments.append(Piece(key, text) if text else None)
+    if not slots and not any(segments):
+        raise ValueError(f"{template_id}.{variant}: 빈 문장")
     return _Compiled(tuple(segments), tuple(slots))
 
 
@@ -96,6 +123,8 @@ def _validate(data: object, source: str) -> dict[str, dict[Variant, str]]:
             line = variants[variant]
             if not isinstance(line, str):
                 raise ValueError(f"{source}: {template_id}.{variant}는 문자열이어야 함")
+            if not line.strip():
+                raise ValueError(f"{source}: {template_id}.{variant}가 비어 있음")
             names = {name for name, _ in placeholders(line)}
             if variant == "strong" and names != set(params):
                 raise ValueError(
@@ -130,7 +159,11 @@ class Templates:
             source, text = f"{lang}.yaml", resource.read_text(encoding="utf-8")
         else:
             source, text = str(path), path.read_text(encoding="utf-8")
-        return cls(lang, _validate(yaml.safe_load(text), source))
+        try:
+            data = yaml.load(text, Loader=_UniqueKeyLoader)
+        except ValueError as e:
+            raise ValueError(f"{source}: {e}") from e
+        return cls(lang, _validate(data, source))
 
     def render(self, msg: Message, variant: Literal["full", "short"] = "full") -> list[Piece]:
         """메시지를 조각 목록으로. full은 메시지의 strength(strong/light) 변형을 쓴다.

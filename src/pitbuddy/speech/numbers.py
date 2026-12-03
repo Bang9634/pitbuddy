@@ -5,7 +5,7 @@
 """
 
 import math
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 from typing import Literal
 
 MAX_VALUE = 9999
@@ -32,10 +32,14 @@ def _split(value: float, decimals: int) -> tuple[int, str]:
     """반올림한 값의 정수부와 (끝의 0을 뺀) 소수 자릿수 문자열."""
     if decimals < 0:
         raise ValueError(f"decimals={decimals} (0 이상이어야 함)")
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(f"{value}: 0 이상의 유한한 값만 읽을 수 있음")
-    # repr을 거쳐 0.305 같은 값이 이진 표현 때문에 0.30으로 내려가지 않게 한다.
-    rounded = Decimal(repr(value)).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    value = float(value)  # numpy 스칼라 등도 같은 방식으로 다룬다
+    # 반올림해도 MAX_VALUE를 넘는 값은 Decimal로 바꾸기 전에 거른다(아주 큰 값도 ValueError).
+    if not math.isfinite(value) or value < 0 or value >= MAX_VALUE + 1:
+        raise ValueError(f"{value}: 0~{MAX_VALUE}의 유한한 값만 읽을 수 있음")
+    # str(float)은 가장 짧은 10진 표현이라 0.305가 이진 표현 때문에 0.30으로 내려가지 않는다.
+    # 호출한 쪽의 decimal 문맥(정밀도·반올림)에 영향받지 않도록 문맥을 따로 둔다.
+    with localcontext(Context(prec=8 + decimals, rounding=ROUND_HALF_UP)):
+        rounded = Decimal(str(value)).quantize(Decimal(1).scaleb(-decimals))
     if rounded > MAX_VALUE:
         raise ValueError(f"{value}: 0~{MAX_VALUE}만 지원")
     integer, _, fraction = f"{rounded:f}".partition(".")

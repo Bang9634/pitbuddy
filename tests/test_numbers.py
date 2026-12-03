@@ -1,5 +1,7 @@
 import math
+from decimal import ROUND_FLOOR, localcontext
 
+import numpy as np
 import pytest
 
 from pitbuddy.speech.numbers import read_number_en, read_number_ko
@@ -115,3 +117,30 @@ def test_out_of_range(v: float) -> None:
 def test_negative_decimals_rejected() -> None:
     with pytest.raises(ValueError):
         read_number_ko(1, decimals=-1)
+
+
+def test_numpy_scalars() -> None:
+    # 메시지 파라미터에 numpy 스칼라가 들어와도 읽는다(타입 힌트는 float이지만 런타임에서 허용).
+    i64: float = np.int64(115)  # pyright: ignore[reportAssignmentType]
+    f32: float = np.float32(0.5)  # pyright: ignore[reportAssignmentType]
+    assert read_number_ko(np.float64(0.47), decimals=2) == ["영", "점", "사", "칠"]
+    assert read_number_ko(i64) == ["백", "십", "오"]
+    assert read_number_en(f32, decimals=2) == ["zero", "point", "five"]
+
+
+def test_independent_of_caller_decimal_context() -> None:
+    with localcontext() as ctx:
+        ctx.prec = 3
+        ctx.rounding = ROUND_FLOOR
+        assert read_number_ko(12.31, decimals=2) == ["십", "이", "점", "삼", "일"]
+        assert read_number_en(0.305, decimals=2) == ["zero", "point", "three", "one"]
+
+
+@pytest.mark.parametrize("v", [1e30, 1e300])
+def test_huge_values_raise_value_error(v: float) -> None:
+    with pytest.raises(ValueError):
+        read_number_ko(v)
+    with localcontext() as ctx:
+        ctx.prec = 3
+        with pytest.raises(ValueError):
+            read_number_en(v, decimals=2)
