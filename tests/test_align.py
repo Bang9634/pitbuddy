@@ -129,3 +129,17 @@ def test_nan_clears_accepted_early_flag() -> None:
     ]
     out = _laps_l(points)
     assert out[-2:] == [3, 3]  # 다음 통과에서 카운터가 한 프레임 늦어도 3으로 보정
+
+
+def test_startup_ambiguity_expires_far_from_line() -> None:
+    # 0.96에서 시작(통과까지 50프레임) → 시작 모호함은 사라진다.
+    # 그래서 통과 때 2프레임 늦은 카운터를 보정한다.
+    approach = [(1, 0.96 + 0.0008 * k) for k in range(50)]  # 0.96 → 0.9992, 프레임당 2.4m
+    crossing = [(1, 0.0004), (1, 0.0009), (2, 0.0014)]
+    out = _laps_l(approach + crossing)
+    assert out[-3:] == [2, 2, 2]
+
+
+def test_jump_into_pre_line_zone_keeps_counter() -> None:
+    # 0.40에서 한 틱 만에 0.95로(1650m): 카운터 증가를 "일찍 바뀜"으로 보지 않고 바로 따른다.
+    assert _laps_l([(2, 0.399), (2, 0.400), (3, 0.950), (3, 0.951)]) == [2, 2, 3, 3]
