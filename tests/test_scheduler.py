@@ -186,15 +186,41 @@ def test_dropped_after_target_corner_passed(templates: Templates, pack: VoicePac
     assert s.tick(frame(3, 0.05), busy=False) is None
 
 
-def test_dropped_when_too_close_to_prepare(
+def test_too_close_retargets_to_next_lap(templates: Templates, pack: VoicePack) -> None:
+    s = make(templates, pack)
+    m = coach()  # 2랩 0.50 진입. 0.46에서는 앞에 말할 구간이 없다 → 3랩 진입으로 한 번 옮긴다
+    s.submit([m])
+    assert s.tick(frame(2, 0.46), busy=False) is None
+    assert s.queued == [m]
+    assert s.tick(frame(3, 0.05), busy=False) is not None  # 3랩 0.50 앞 두 번째 구간
+
+
+def test_too_close_twice_drops(
     templates: Templates, pack: VoicePack, caplog: pytest.LogCaptureFixture
 ) -> None:
     s = make(templates, pack)
-    s.submit([coach()])  # 2랩 0.50 진입. 0.46에서는 앞에 zone이 없다
+    s.submit([coach()])
+    assert s.tick(frame(2, 0.46), busy=False) is None  # 한 번 옮김 → 3랩
     with caplog.at_level(logging.DEBUG, logger="pitbuddy.speech.scheduler"):
-        assert s.tick(frame(2, 0.46), busy=False) is None
+        assert s.tick(frame(3, 0.46), busy=False) is None  # 또 늦음 → 버림
     assert s.queued == []
     assert "coach.brake_early" in caplog.text
+
+
+def test_lap_end_advice_for_corner_after_line_is_retargeted(
+    templates: Templates, pack: VoicePack
+) -> None:
+    # Coach는 랩이 끝날 때 조언을 확정한다. 0.02 코너를 3랩 대상으로 3랩 0.001에 넣으면
+    # 접근 구간이 이미 지났으므로 4랩 진입으로 옮겨 3랩 끝(0.95)에 말한다.
+    s = make(templates, pack, NEAR_LINE_ZONES, NEAR_LINE_CORNERS)
+    m = coach(corner_start=0.02, target_lap=3)
+    s.submit([m])
+    assert s.tick(frame(3, 0.001), busy=False) is None
+    assert s.queued == [m]
+    assert s.tick(frame(3, 0.36), busy=False) is None  # 4랩 0.02 앞 세 번째 구간
+    u = s.tick(frame(3, 0.95), busy=False)
+    assert u is not None
+    assert u.message == m
 
 
 def test_margin_blocks_tight_fit(templates: Templates, pack: VoicePack) -> None:
@@ -278,7 +304,7 @@ def test_priority_then_creation_order(templates: Templates, pack: VoicePack) -> 
 
 def test_shorter_lower_priority_message_fills_gap(templates: Templates, pack: VoicePack) -> None:
     s = make(templates, pack)
-    long = coach(None, None, priority=Priority.URGENT)  # short 1.65초
+    long = coach(None, None, priority=Priority.STRATEGY)  # short 1.65초
     quick = coach(None, None, "coach.time_loss", Priority.COACHING)
     s.submit([long, quick])
     # zone 끝까지 110m, 50 m/s: 0.8 × 110 / 50 − 0.3 = 1.46초.
@@ -312,3 +338,69 @@ def test_unrenderable_dropped(templates: Templates, pack: VoicePack) -> None:
     s.submit([unknown, too_big])
     assert s.tick(frame(2, 0.36), busy=False) is None
     assert s.queued == []
+
+
+def test_waiting_urgent_blocks_lower_priority(templates: Templates, pack: VoicePack) -> None:
+    s = make(templates, pack)
+    urgent = coach(None, None, priority=Priority.URGENT)  # short 1.65초
+    quick = coach(None, None, "coach.time_loss", Priority.COACHING)  # short 1.2초
+    s.submit([urgent, quick])
+    assert s.tick(frame(2, 0.428), busy=False) is None  # 1.46초: 긴급이 안 들어가니 아무것도 안 함
+    assert s.queued == [urgent, quick]
+    u = s.tick(frame(2, 0.36), busy=False)
+    assert u is not None
+    assert u.message == urgent
+
+
+def test_ineligible_urgent_does_not_block(templates: Templates, pack: VoicePack) -> None:
+    s = make(templates, pack)
+    urgent = coach(corner_start=0.50, target_lap=5, priority=Priority.URGENT)  # 아직 먼 진입
+    quick = coach(None, None, "coach.time_loss", Priority.COACHING)
+    s.submit([urgent, quick])
+    u = s.tick(frame(2, 0.36), busy=False)
+    assert u is not None
+    assert u.message == quick
+
+
+def test_wrapping_zone_counted_again_before_target(templates: Templates, pack: VoicePack) -> None:
+    # 지금 있는 zone(0.90~0.15)이 같은 랩 0.90에 다시 나오므로, 0.985 진입 앞 세 번째 구간이다.
+    zones = [SpeakZone(0.90, 0.15), SpeakZone(0.45, 0.60)]
+    corners = [CornerSpan(1, 0.985, 0.03), CornerSpan(2, 0.20, 0.40)]
+    s = make(templates, pack, zones, corners)
+    s.submit([coach(corner_start=0.985, target_lap=2)])
+    assert s.tick(frame(2, 0.05), busy=False) is None
+    assert s.tick(frame(2, 0.50), busy=False) is not None  # 두 번째 구간
+
+
+def test_pct_one_is_end_of_lap(templates: Templates, pack: VoicePack) -> None:
+    # 2랩 pct 1.0 = 2랩 끝(= 3랩 0.0). 2랩 0.20 진입은 지났고, 3랩 0.20 진입은 0.2랩 앞이다.
+    s = make(templates, pack)
+    passed = coach(corner_start=0.20, target_lap=2)
+    s.submit([passed])
+    assert s.tick(frame(2, 1.0), busy=False) is None
+    assert s.queued == []
+    upcoming = coach(corner_start=0.20, target_lap=3)
+    s.submit([upcoming])
+    u = s.tick(frame(2, 1.0), busy=False)
+    assert u is not None
+    assert u.message == upcoming
+
+
+def test_zone_inside_corner_is_not_an_approach_window(
+    templates: Templates, pack: VoicePack
+) -> None:
+    # 트랙 파일 zone (0.42, 0.46)이 코너 9 안에 통째로 들어 있으면 말할 구간이 아니다.
+    # 그래서 0.10은 0.50 진입 앞 두 번째 구간(0.05~0.15 다음은 0.20~0.35뿐)이다.
+    zones = [SpeakZone(0.05, 0.15), SpeakZone(0.20, 0.35), SpeakZone(0.42, 0.46)]
+    corners = [CornerSpan(9, 0.40, 0.48), CornerSpan(2, 0.50, 0.90)]
+    s = make(templates, pack, zones, corners)
+    s.submit([coach()])
+    assert s.tick(frame(2, 0.10), busy=False) is not None
+
+
+def test_full_lap_zone_has_a_lap_of_room(templates: Templates, pack: VoicePack) -> None:
+    s = make(templates, pack, [SpeakZone(0.0, 1.0)], [])
+    s.submit([coach(None, None)])
+    u = s.tick(frame(2, 0.0), busy=False)
+    assert u is not None
+    assert u.variant == "full"

@@ -576,15 +576,18 @@ class Scheduler:
     def queued(self) -> list[Message]   # 아직 말하지 않은 메시지(말할 순서대로)
 ```
 
-위치는 랩 번호와 `lap_dist_pct`를 이어 본다(2랩 0.95 = 2.95). 코너 메시지(`corner_start_pct` + `target_lap`)의 대상은 **`target_lap`에서 그 코너에 들어가는 순간**(= `target_lap + corner_start_pct`)이다. 시작이 0.0 근처인 코너는 접근 직선이 직전 랩 끝에 있다.
+위치는 진행도 = 랩 번호 + `lap_dist_pct`로 이어 본다(2랩 0.95 = 2.95, 2랩 pct 1.0 = 2랩 끝 = 3.0). 원형 위치를 볼 때만 pct를 0..1로 접는다. 코너 메시지(`corner_start_pct` + `target_lap`)의 대상은 **`target_lap`에서 그 코너에 들어가는 순간**(진행도 `target_lap + corner_start_pct`)이다. 시작이 0.0 근처인 코너는 접근 직선이 직전 랩 끝에 있다.
+
+**말할 구간** = zone에서 코너 구간을 뺀 나머지 중 길이가 있는 조각. 코너 안에 든 zone(트랙 파일 zone이 코너와 겹친 부분)은 말할 구간이 아니다. 구간은 매 랩 다시 나오므로 진입 앞의 구간은 앞으로 나올 **발생**을 센다(지금 있는 구간도 진입 전에 다시 나오면 센다).
 
 규칙:
-1. `busy`(재생 중)면 None. 현재 위치가 어떤 zone 안도 아니면 None.
-2. 허용 시간 = 0.8 × (현재 위치에서 min(zone 끝, 앞쪽 다음 코너 시작)까지의 거리 m) / max(speed, 10 m/s) − 0.3초 (가속과 출력 지연 여유). 거리는 `pct_distance` × `track_length_m`. zone이 코너와 겹쳐 지금 코너 안이면 0m.
-3. 버림: `session_time > expires_at`. 코너 메시지는 대상 진입까지 남은 랩 수 `(target_lap − frame.lap) + (corner_start_pct − pct)`가 0 이하(진입이 지남)이거나, 1랩 미만 앞인데 진입 전까지 말할 zone이 더 없으면(준비가 늦음, debug 로그) 버린다. 다음 랩으로 옮기지 않는다(실수가 반복되면 Coach가 다시 조언한다). `target_lap`만 있는 메시지는 `frame.lap > target_lap`이면 버린다.
-4. 후보: 우선순위 → 생성 시각 → 넣은 순. 코너 메시지는 대상 진입이 1랩 미만 앞이고 **현재 zone이 그 진입 앞의 마지막 zone이거나 그 직전 zone**일 때만(현재 위치와 진입 사이에서 시작하는 다른 zone이 1개 이하). `corner_start_pct`가 없으면 어느 zone에서나(`target_lap`만 있으면 그 랩에서만).
-5. full 길이 ≤ 허용 시간이면 full, 아니면 short 길이 ≤ 허용 시간이면 short, 둘 다 안 되면 그 메시지는 대기열에 두고 다음 후보를 본다.
-6. full·short 모두 조립 불가(렌더 실패 또는 `duration` None) 메시지는 경고 로그를 남기고 대기열에서 제거. 한쪽만 되면 그쪽만 쓴다.
+1. `busy`(재생 중)면 None. 현재 위치가 말할 구간 안이 아니면 None.
+2. 허용 시간 = 0.8 × (지금 구간의 끝까지 거리 m) / max(speed, 10 m/s) − 0.3초 (가속과 출력 지연 여유). 구간의 끝은 zone 끝 또는 다음 코너 시작이고, 코너 메시지는 대상 진입까지로도 제한한다. 한 바퀴 전체 zone(`SpeakZone(0.0, 1.0)`)은 한 바퀴만큼 남는다.
+3. 버림: `session_time > expires_at`, 대상 진입이 지남(남은 진행도 `target_lap + corner_start_pct − 진행도` ≤ 0), 조립 불가. `target_lap`만 있는 메시지는 `frame.lap > target_lap`이면 버린다.
+4. 준비가 늦음: 대상 진입이 1랩 미만 앞인데 지금 말할 구간 밖이고 진입 전까지 시작하는 구간도 없으면, 다음 랩의 같은 코너 진입(`target_lap + 1`)으로 **한 번** 옮긴다(Coach가 랩 끝에 확정한 0.0 근처 코너 조언도 다음 접근에서 말할 수 있게). 옮긴 뒤 또 늦으면 버린다(debug 로그). `Message`는 바꾸지 않고 스케줄러가 메시지별로 기록한다.
+5. 후보: 우선순위 → 생성 시각 → 넣은 순. 코너 메시지는 대상 진입이 1랩 미만 앞이고 **지금 구간이 그 진입 앞의 마지막 구간이거나 그 직전 구간**일 때만(지금 위치와 진입 사이에서 시작하는 구간 발생이 1개 이하). `corner_start_pct`가 없으면 어느 구간에서나(`target_lap`만 있으면 그 랩에서만).
+6. full 길이 ≤ 허용 시간이면 full, 아니면 short 길이 ≤ 허용 시간이면 short. 둘 다 안 되면 그 메시지는 대기열에 두고 다음 후보를 본다. 단, 말할 자격이 있는 URGENT가 기다리는 동안에는 그보다 낮은 우선순위는 말하지 않는다.
+7. full·short 모두 조립 불가(렌더 실패 또는 `duration` None) 메시지는 경고 로그를 남기고 대기열에서 제거. 한쪽만 되면 그쪽만 쓴다.
 
 - [ ] **Step 1: 실패하는 테스트** (FakeTTS로 만든 팩, zone `[(0.92, 0.15), (0.35, 0.45)]`, 코너 `[(0.20, 0.33), (0.50, 0.90)]`, 트랙 5000m)
 
@@ -599,7 +602,13 @@ def test_zone_wrapping_sf_before_line():       # corner_start 0.20, target_lap=2
 def test_corner_near_start_line_spoken_on_previous_lap():  # corner_start 0.02, target_lap=3 → lap 2·pct 0.95에서 말함
 def test_corner_near_start_line_not_spoken_on_target_lap(): # 같은 메시지, lap 3·pct 0.36 → 진입이 지나 버려짐
 def test_dropped_after_target_corner_passed(): # target_lap=2, lap 2·pct 0.25(코너 0.20 지남) → 버려짐, 이후 lap 3에서도 안 나옴
-def test_dropped_when_too_close_to_prepare():  # lap 2·pct 0.46(0.50 진입 앞에 zone 없음) → 버려짐, debug 로그
+def test_too_close_retargets_to_next_lap():    # lap 2·pct 0.46(0.50 진입 앞에 구간 없음) → 3랩 진입으로 옮겨 3랩에 말함
+def test_too_close_twice_drops():              # 옮긴 뒤 lap 3·pct 0.46에서 또 늦음 → 버림, debug 로그
+def test_lap_end_advice_for_corner_after_line_is_retargeted(): # 0.02 코너·target 3을 lap 3·pct 0.001에 넣음 → lap 3·pct 0.95에서 말함
+def test_wrapping_zone_counted_again_before_target(): # zone (0.90,0.15)·(0.45,0.60), lap 2·pct 0.05, 진입 0.985 → 세 번째 구간이라 None
+def test_pct_one_is_end_of_lap():              # lap 2·pct 1.0: 2랩 0.20 진입은 지남, 3랩 0.20 진입은 말함
+def test_zone_inside_corner_is_not_an_approach_window(): # 코너 안 zone은 세지 않음
+def test_full_lap_zone_has_a_lap_of_room():    # SpeakZone(0.0, 1.0), pct 0.0 → full
 def test_margin_blocks_tight_fit():            # 남은 거리 50m·30m/s(1.03초) < short 1.65초 → None, 대기열 유지
 def test_short_variant_when_full_too_long():   # 남은 거리 100m·30m/s(2.37초): full 4.4초 > 2.37 ≥ short → pieces == short 렌더
 def test_corner_inside_zone_limits_time():     # zone을 파고드는 코너 0.40까지 200m(2.9초) → short
@@ -608,6 +617,7 @@ def test_expired_dropped():                    # session_time > expires_at → N
 def test_busy_blocks():                        # busy=True → None
 def test_priority_then_creation_order():       # URGENT → 생성 순
 def test_shorter_lower_priority_message_fills_gap(): # 긴 메시지가 안 들어가면 들어가는 다음 후보
+def test_waiting_urgent_blocks_lower_priority(): # 자격 있는 URGENT가 안 들어가면 낮은 우선순위도 말하지 않음
 def test_unassemblable_dropped():              # 조각 없음 → 경고, 대기열에서 제거
 ```
 
