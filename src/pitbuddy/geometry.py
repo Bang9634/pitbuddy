@@ -22,6 +22,8 @@ class SpeakZone:
 
 def pct_in_span(pct: float, start: float, end: float) -> bool:
     """pct가 반개구간 [start, end)에 있는지. 1.0과 0.0은 같은 위치로 본다."""
+    if end - start >= 1.0:  # 한 바퀴 전체
+        return True
     p, s, e = pct % 1.0, start % 1.0, end % 1.0
     if s <= e:
         return s <= p < e

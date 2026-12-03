@@ -289,7 +289,7 @@ def find_track_file(session: SessionInfo, dirs: list[Path]) -> TrackFile | None 
 
 `segment_corners` 알고리즘: 속도를 1m 간격으로 재표본화하고 15m 이동평균 → `scipy.signal.find_peaks(-speed, prominence=8/3.6)`로 극소점. 각 극소점에서 **실제 진입·탈출 지점**으로 경계를 잡는다(속도 극대점은 탐색 한계로만 쓴다):
 - 시작 = 극소점 이전(직전 극대점까지) 마지막으로 `brake >= 0.10`이 시작된 지점. 브레이크가 없으면 속도가 직전 극대점보다 3% 떨어지기 시작한 지점.
-- 끝 = 극소점 이후 다음 속도 극대점까지 안에서 `throttle >= 0.98`이 된 첫 지점. 그 안에 없으면(부분 스로틀로 탈출) 다음 속도 극대점.
+- 끝 = 극소점 이후 다음 속도 극대점까지 안에서 `throttle >= 0.98`이고 `|steering| < 0.05 rad`가 처음 함께 성립한 지점(풀 스로틀이어도 핸들을 꺾고 있으면 아직 코너). 그 안에 없으면 다음 속도 극대점.
 - 인접 코너가 겹치면 두 극소점의 중간에서 자른다. 번호는 lap_dist 순서대로 1부터, 출발선에 걸친 코너는 `end < start`. 극소점이 없으면 빈 리스트.
 
 `derive_speak_zones`: 코너 구간 밖에서 `throttle >= 0.98`이고 `brake == 0`이 연속 2.0초 이상인 구간. 트랙 파일이 있으면 파일 값이 우선한다(엔진에서 처리, T10).
@@ -315,6 +315,7 @@ def test_straight_only_lap_has_no_corners():   # 코너 없는 합성 랩(오벌
 def test_speak_zones_avoid_corners():          # 모든 zone이 어떤 코너와도 겹치지 않음
 def test_corner_across_sf_line():              # corners=[SyntheticCorner(0.985, 0.06, 90)](정점이 출발선 뒤) → 하나의 CornerSpan(end<start)
 def test_partial_throttle_exit_falls_back():   # 탈출 스로틀이 0.98에 못 미치는 랩 → 끝 = 다음 속도 극대점
+def test_full_throttle_while_steering_is_corner(): # 기본 합성 랩: 코너 1의 끝 ≥ 조향이 0이 되는 지점(0.30), 발화 구간이 그 앞에서 시작하지 않음
 def test_find_track_file_by_id(tmp_path):      # 위 YAML 저장 → 찾음 / 다른 id → None
 ```
 
@@ -338,7 +339,7 @@ class CornerMetrics:
     brake_m: float | None        # 탐색 창 [max(start-150m, 직전 코너 끝), 최저속 지점]에서 첫 brake>=0.10
     min_speed: float             # m/s
     throttle_m: float | None     # 최저속 이후 첫 throttle>=0.90
-    time_in_window: float        # 창 [start-150m, end] 통과 시간, 경계 시각은 보간(s)
+    time_in_window: float        # 창 [max(start-150m, 직전 코너 끝), end] 통과 시간, 경계 시각은 보간(s)
 
 @dataclass(frozen=True)
 class CornerDelta:
@@ -442,7 +443,8 @@ class Templates:
 
 @dataclass(frozen=True)
 class Piece:
-    key: str    # 음성 파일 이름(확장자 제외). 문장: "tpl.<template_id>.<strong|light|short>.<순번>", 숫자: "num.<단어>"
+    key: str    # 음성 파일 이름(확장자 제외). 문장: "tpl.<template_id>.<변형>.<슬롯>", 숫자: "num.<단어>"
+                # 슬롯 = 이 문장 조각 바로 뒤에 오는 자리표시자 이름, 마지막 조각은 "end". 예: "tpl.coach.brake_early.strong.loss_s"
     text: str   # TTS에 넣을 글자
 ```
 
@@ -461,7 +463,7 @@ coach.brake_early:
   short: "{corner}번, 브레이크 {distance_m}미터 늦게."
 ```
 
-ko/en 모두 `TEMPLATE_PARAMS`의 5개 template_id에 대해 `strong`, `light`, `short`를 두고, 각 변형의 자리표시자 집합이 `TEMPLATE_PARAMS`와 같아야 한다(`short`는 부분집합 허용). `variant="full"`은 메시지의 strength(strong/light)를 쓴다. 문장 조각의 key는 템플릿 ID·변형·순번으로 정해지므로 문장 텍스트를 고쳐도 사용자가 등록한 음성 파일 이름은 그대로다.
+ko/en 모두 `TEMPLATE_PARAMS`의 5개 template_id에 대해 `strong`, `light`, `short`를 둔다. `strong`의 자리표시자 집합은 `TEMPLATE_PARAMS`와 같아야 하고, `light`·`short`는 부분집합이면 된다. `variant="full"`은 메시지의 strength(strong/light)를 쓴다. 문장 조각의 key는 템플릿 ID·변형·뒤에 오는 자리표시자로 정해진다. 문구만 다듬으면 등록한 음성이 유지되고, 자리표시자 순서를 바꾸면 이름이 달라져 옛 음성이 엉뚱한 자리에 붙지 않는다(기본 팩으로 대체).
 
 - [ ] **Step 1: 실패하는 테스트**
 
@@ -474,7 +476,7 @@ def test_en(): assert read_number_en(0.31, decimals=2) == ["zero","point","three
 def test_render_ko_brake_early():
     m = Message("coach.brake_early", {"corner": 3, "loss_s": 0.31, "distance_m": 10}, Priority.COACHING, "strong", 0, 100)
     assert [p.text for p in Templates.load("ko").render(m)] == ["삼","번 코너, 브레이크 너무 일러.","영","점","삼","일","초 잃었어.","십","미터 더 들어가 봐."]
-    assert Templates.load("ko").render(m)[1].key == "tpl.coach.brake_early.strong.0"
+    assert Templates.load("ko").render(m)[1].key == "tpl.coach.brake_early.strong.loss_s"
 def test_all_templates_have_all_variants():    # ko, en 각각 5개 id × 3개 변형, 자리표시자 ⊆/= TEMPLATE_PARAMS
 ```
 

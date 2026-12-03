@@ -50,9 +50,10 @@ class NpzSource:
                 k: data[k] for k in data.files if k != "__meta__"
             }
         self._n = len(self._columns["session_time"])
-        if self._n > 1 and not bool(np.all(np.diff(self._columns["session_time"]) > 0)):
+        t = self._columns["session_time"]
+        if not bool(np.all(np.isfinite(t))) or (self._n > 1 and not bool(np.all(np.diff(t) > 0))):
             raise ValueError(
-                f"{path}: session_time이 순증가하지 않음 (세션 하나, 중복 없는 틱이어야 함)"
+                f"{path}: session_time이 유한하고 순증가해야 함 (세션 하나, 중복 없는 틱)"
             )
 
     @property

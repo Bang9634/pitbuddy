@@ -105,3 +105,14 @@ def test_session_continuous_across_sf_corner() -> None:
         return [f.speed for f in frames if f.lap == 2 and f.lap_dist_pct < 0.06]
 
     assert head(slow2) == pytest.approx(head(plain))
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan")])
+def test_npz_rejects_non_finite_time(tmp_path: Path, bad: float) -> None:
+    from dataclasses import replace
+
+    frames = synthetic_session_frames([{}])
+    frames[-1] = replace(frames[-1], session_time=bad)
+    write_npz(tmp_path / "s.npz", synthetic_session(), frames)
+    with pytest.raises(ValueError, match="session_time"):
+        NpzSource(tmp_path / "s.npz")

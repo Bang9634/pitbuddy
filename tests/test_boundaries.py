@@ -29,11 +29,20 @@ def test_import_scanner_catches_indirect_forms() -> None:
     ]
 
 
+def _inside_telemetry(module: str) -> bool:
+    return module == "pitbuddy.telemetry" or module.startswith("pitbuddy.telemetry.")
+
+
+def test_sibling_prefix_is_not_inside() -> None:
+    assert not _inside_telemetry("pitbuddy.telemetry_helpers")
+    assert _inside_telemetry("pitbuddy.telemetry.frame")
+
+
 def test_telemetry_imports_nothing_else() -> None:
     offenders = [
         f"{p.name}: {m}"
         for p in TELEMETRY.glob("*.py")
         for m in _imported_modules(p.read_text(encoding="utf-8"))
-        if m.split(".")[0] == "pitbuddy" and not m.startswith("pitbuddy.telemetry")
+        if m.split(".")[0] == "pitbuddy" and not _inside_telemetry(m)
     ]
     assert offenders == []
