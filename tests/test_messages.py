@@ -30,3 +30,19 @@ def test_schema_covers_phase1_templates() -> None:
         "coach.throttle_late",
         "coach.time_loss",
     }
+
+
+def test_rejects_negative_and_non_finite() -> None:
+    with pytest.raises(ValueError, match="distance_m"):
+        _msg("coach.brake_early", {"corner": 3, "loss_s": 0.31, "distance_m": -10})
+    with pytest.raises(ValueError, match="loss_s"):
+        _msg("coach.time_loss", {"corner": 3, "loss_s": float("nan")})
+
+
+def test_params_snapshot_is_immutable() -> None:
+    params: dict[str, int | float] = {"corner": 3, "loss_s": 0.31, "distance_m": 10}
+    m = _msg("coach.brake_early", params)
+    del params["distance_m"]
+    assert m.params["distance_m"] == 10
+    with pytest.raises(TypeError):
+        m.params["corner"] = 4  # type: ignore[index]

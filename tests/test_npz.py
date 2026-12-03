@@ -78,3 +78,30 @@ def test_synthetic_exit_speed_restored_after_slow_apex() -> None:
     slow = synthetic_lap(1, 0.0, min_speed_delta_kmh={3: -5})
     after = [f for f in slow if f.lap_dist > 0.88 * 3000 + 2]
     assert after[0].speed == pytest.approx(250 / 3.6, rel=0.001)
+
+
+def test_npz_rejects_non_increasing_time(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    frames = synthetic_session_frames([{}])
+    frames[5] = replace(frames[5], session_time=frames[4].session_time)
+    write_npz(tmp_path / "s.npz", synthetic_session(), frames)
+    with pytest.raises(ValueError, match="session_time"):
+        NpzSource(tmp_path / "s.npz")
+
+
+def test_session_continuous_across_sf_corner() -> None:
+    # 0.985에서 시작한 코너는 1랩에 속한다.
+    # 2랩의 설정이 2랩 첫 부분(그 코너의 뒷부분)을 바꾸면 안 된다.
+    from tests.synthetic import SyntheticCorner
+
+    corner = [SyntheticCorner(0.985, 0.06, 90)]
+    plain = synthetic_session_frames([{"corners": corner}, {"corners": corner}])
+    slow2 = synthetic_session_frames(
+        [{"corners": corner}, {"corners": corner, "min_speed_delta_kmh": {1: -10}}]
+    )
+
+    def head(frames: list) -> list[float]:  # type: ignore[type-arg]
+        return [f.speed for f in frames if f.lap == 2 and f.lap_dist_pct < 0.06]
+
+    assert head(slow2) == pytest.approx(head(plain))

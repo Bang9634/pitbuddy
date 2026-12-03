@@ -47,12 +47,21 @@ def synthetic_session() -> SessionInfo:
     )
 
 
+@dataclass(frozen=True)
+class _LapSettings:
+    brake_shift_m: dict[int, float]
+    min_speed_delta_kmh: dict[int, float]
+
+
 def _profile(
     corners: Sequence[SyntheticCorner],
-    brake_shift_m: dict[int, float],
-    min_speed_delta_kmh: dict[int, float],
+    settings: tuple[_LapSettings, _LapSettings, _LapSettings],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """3랩 길이 격자에서 속도·브레이크·스로틀·조향을 계산하고 가운데 랩을 돌려준다."""
+    """이전·현재·다음 랩을 이어 계산하고 가운데(현재) 랩을 돌려준다.
+
+    코너는 시작한 랩의 설정을 따른다.
+    그래서 출발선을 넘는 코너의 뒷부분은 이전 랩 설정으로 계산된다.
+    """
     big_l = TRACK_LENGTH_M
     d = np.arange(0.0, 3 * big_l, _DS)
     speed = np.full_like(d, V_STRAIGHT)
@@ -62,6 +71,8 @@ def _profile(
     vs2 = V_STRAIGHT**2
 
     for lap_k in range(3):
+        brake_shift_m = settings[lap_k].brake_shift_m
+        min_speed_delta_kmh = settings[lap_k].min_speed_delta_kmh
         for number, c in enumerate(corners, start=1):
             start = c.start_pct * big_l + lap_k * big_l
             span = ((c.end_pct - c.start_pct) % 1.0) * big_l
@@ -101,13 +112,23 @@ def synthetic_lap(
     off_track: bool = False,
     pit: bool = False,
     corners: Sequence[SyntheticCorner] | None = None,
+    prev: dict[str, Any] | None = None,
+    next_: dict[str, Any] | None = None,
 ) -> list[Frame]:
     """랩 하나를 60Hz 프레임으로.
 
     brake_shift_m[c] = -12 이면 코너 c(1부터)의 브레이크를 12m 일찍 밟는다.
+    prev/next_는 이웃 랩의 brake_shift_m·min_speed_delta_kmh(없으면 이 랩과 같음).
     """
+    me = _LapSettings(brake_shift_m or {}, min_speed_delta_kmh or {})
+
+    def neighbor(kw: dict[str, Any] | None) -> _LapSettings:
+        if kw is None:
+            return me
+        return _LapSettings(kw.get("brake_shift_m") or {}, kw.get("min_speed_delta_kmh") or {})
+
     speed, brake, throttle, steering = _profile(
-        CORNERS if corners is None else corners, brake_shift_m or {}, min_speed_delta_kmh or {}
+        CORNERS if corners is None else corners, (neighbor(prev), me, neighbor(next_))
     )
     dist = np.arange(len(speed)) * _DS
     elapsed = np.concatenate([[0.0], np.cumsum(_DS / speed[:-1])])
@@ -145,7 +166,9 @@ def synthetic_session_frames(laps: list[dict[str, Any]]) -> list[Frame]:
     frames: list[Frame] = []
     t = 0.0
     for number, kwargs in enumerate(laps, start=1):
-        lap_frames = synthetic_lap(number, t, **kwargs)
+        prev = laps[number - 2] if number > 1 else None
+        next_ = laps[number] if number < len(laps) else None
+        lap_frames = synthetic_lap(number, t, prev=prev, next_=next_, **kwargs)
         frames += lap_frames
         t = lap_frames[-1].session_time + DT
     return frames

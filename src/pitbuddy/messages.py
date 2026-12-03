@@ -1,8 +1,10 @@
 """분석이 내보내고 발화 쪽이 받는 메시지 (계약 2)."""
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import IntEnum
+from types import MappingProxyType
 from typing import Literal
 
 
@@ -43,6 +45,13 @@ class Message:
     target_lap: int | None = None  # 이 랩의 그 코너 진입 전까지만 유효하다
 
     def __post_init__(self) -> None:
+        # 호출자의 dict가 나중에 바뀌어도 검증된 메시지가 그대로이도록 읽기 전용 사본을 둔다.
+        object.__setattr__(self, "params", MappingProxyType(dict(self.params)))
+        for name, value in self.params.items():
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(
+                    f"{self.template_id}: {name}={value} (0 이상의 유한한 값이어야 함)"
+                )
         expected = TEMPLATE_PARAMS.get(self.template_id)
         if expected is None:
             return

@@ -241,6 +241,7 @@ class Lap:
     valid: bool
     invalid_reason: str | None   # "first", "pit", "off_track", "incident", "incomplete", "lap_jump"
     lead_in: tuple[Frame, ...]   # 직전 랩의 마지막 400m 프레임(첫 랩이면 빈 튜플). 출발선 근처 코너 비교용
+    lead_in_clean: bool          # lead_in에 pit·off_track·incident 사유에 해당하는 프레임이 없고 랩 번호가 이어지면 True
 
 class LapSplitter:
     def feed(self, frame: Frame) -> Lap | None   # 랩이 끝나는 프레임에서 완성된 Lap 반환
@@ -258,6 +259,7 @@ def test_missing_surface_skips_rule():         # track_surface=None 프레임 �
 def test_lap_jump_invalid_then_recovers():     # 랩 번호 2→4 → 4는 "lap_jump", 5는 valid
 def test_not_in_world_is_pit():                # track_surface=-1 프레임 → "pit"
 def test_lead_in_is_previous_lap_tail():       # 두 번째 랩의 lead_in 길이 ≈ 400m, 첫 랩은 ()
+def test_lead_in_dirty_after_off_track_tail(): # 직전 랩 끝 400m 안에서 off_track → 다음 랩 lead_in_clean is False (랩 자체는 valid 가능)
 ```
 
 - [ ] **Step 2~4:** 실패 확인 → 구현 → `uv run pytest tests/test_laps.py -v` 통과
@@ -287,7 +289,7 @@ def find_track_file(session: SessionInfo, dirs: list[Path]) -> TrackFile | None 
 
 `segment_corners` 알고리즘: 속도를 1m 간격으로 재표본화하고 15m 이동평균 → `scipy.signal.find_peaks(-speed, prominence=8/3.6)`로 극소점. 각 극소점에서 **실제 진입·탈출 지점**으로 경계를 잡는다(속도 극대점은 탐색 한계로만 쓴다):
 - 시작 = 극소점 이전(직전 극대점까지) 마지막으로 `brake >= 0.10`이 시작된 지점. 브레이크가 없으면 속도가 직전 극대점보다 3% 떨어지기 시작한 지점.
-- 끝 = 극소점 이후 `throttle >= 0.98`이 된 첫 지점.
+- 끝 = 극소점 이후 다음 속도 극대점까지 안에서 `throttle >= 0.98`이 된 첫 지점. 그 안에 없으면(부분 스로틀로 탈출) 다음 속도 극대점.
 - 인접 코너가 겹치면 두 극소점의 중간에서 자른다. 번호는 lap_dist 순서대로 1부터, 출발선에 걸친 코너는 `end < start`. 극소점이 없으면 빈 리스트.
 
 `derive_speak_zones`: 코너 구간 밖에서 `throttle >= 0.98`이고 `brake == 0`이 연속 2.0초 이상인 구간. 트랙 파일이 있으면 파일 값이 우선한다(엔진에서 처리, T10).
@@ -311,7 +313,8 @@ def test_segments_three_synthetic_corners():   # 3개, 각 시작이 합성 브�
 def test_corners_leave_straights():            # 합성 랩에서 derive_speak_zones 결과가 3개 이상, 코너와 겹침 없음
 def test_straight_only_lap_has_no_corners():   # 코너 없는 합성 랩(오벌 흉내) → []
 def test_speak_zones_avoid_corners():          # 모든 zone이 어떤 코너와도 겹치지 않음
-def test_corner_across_sf_line():              # 출발선에 걸친 코너(시작 0.97, 끝 0.03)를 가진 합성 랩 → 하나의 CornerSpan(end<start)
+def test_corner_across_sf_line():              # corners=[SyntheticCorner(0.985, 0.06, 90)](정점이 출발선 뒤) → 하나의 CornerSpan(end<start)
+def test_partial_throttle_exit_falls_back():   # 탈출 스로틀이 0.98에 못 미치는 랩 → 끝 = 다음 속도 극대점
 def test_find_track_file_by_id(tmp_path):      # 위 YAML 저장 → 찾음 / 다른 id → None
 ```
 
@@ -332,7 +335,7 @@ def test_find_track_file_by_id(tmp_path):      # 위 YAML 저장 → 찾음 / �
 @dataclass(frozen=True)
 class CornerMetrics:
     # 모든 거리는 코너 시작 기준으로 펼친 미터(음수 = 코너 시작 전). 출발선을 넘어도 연속.
-    brake_m: float | None        # 탐색 창 [start-150m, 최저속 지점]에서 첫 brake>=0.10
+    brake_m: float | None        # 탐색 창 [max(start-150m, 직전 코너 끝), 최저속 지점]에서 첫 brake>=0.10
     min_speed: float             # m/s
     throttle_m: float | None     # 최저속 이후 첫 throttle>=0.90
     time_in_window: float        # 창 [start-150m, end] 통과 시간, 경계 시각은 보간(s)
@@ -345,8 +348,8 @@ class CornerDelta:
     throttle_m: float | None     # lap - ref. 양수 = 늦게 밟음
     loss_s: float                # lap - ref. 양수 = 잃음
 
-def measure_corner(lap: Lap, span: CornerSpan, track_length_m: float) -> CornerMetrics | None
-    # 창의 샘플이 없으면(lead_in 부족 등) None
+def measure_corner(lap: Lap, span: CornerSpan, prev_end_pct: float, track_length_m: float) -> CornerMetrics | None
+    # 창이 lead_in을 써야 하는데 lead_in이 없거나 lead_in_clean이 False면 None
 def compare_laps(lap: Lap, ref: Lap, corners: list[CornerSpan], track_length_m: float) -> list[CornerDelta]
     # 어느 한쪽이 None인 코너는 결과에서 뺀다
 ```
@@ -362,6 +365,8 @@ def test_identical_laps_zero_delta():          # 모든 loss_s ≈ 0 (abs 0.005)
 def test_min_speed_delta():                    # min_speed_delta_kmh={3: -5} → min_speed*3.6 ≈ -5 (abs 1)
 def test_no_brake_corner_returns_none():       # 브레이크 없는 구간 → brake_m is None
 def test_corner_across_sf_uses_lead_in():      # 출발선 코너 + brake_shift -12 → brake_m ≈ -12 (abs 2), 한 바퀴 차이 아님
+def test_close_corner_ignores_previous_brake():# 코너 사이가 짧은 합성 트랙에서 앞 코너만 brake_shift → 뒤 코너 brake_m ≈ 0, loss_s ≈ 0
+def test_dirty_lead_in_skips_sf_corner():      # lead_in_clean=False인 랩 → 출발선 코너가 결과에 없음
 ```
 
 - [ ] **Step 2~4:** 실패 확인 → 구현 → 통과
@@ -523,12 +528,12 @@ def test_all_keys_are_safe_filenames():        # all_pieces()의 key에 / \ : * 
 **Files:** Create `src/pitbuddy/speech/scheduler.py`, `tests/test_scheduler.py`
 
 **Interfaces:**
-- Consumes: `Message`, `Frame`, `SpeakZone`, `pct_in_span`, `pct_distance` (T2 `geometry`), `Templates`, `VoicePack`
+- Consumes: `Message`, `Frame`, `SpeakZone`, `pct_in_span`, `pct_distance` (T2 `geometry`), `Templates`, `Piece`(T7), `VoicePack`
 - Produces:
 
 ```python
 @dataclass(frozen=True)
-class Utterance: message: Message; pieces: list[str]; duration: float
+class Utterance: message: Message; pieces: list[Piece]; duration: float   # Piece는 T7
 
 class Scheduler:
     def __init__(self, zones: list[SpeakZone], templates: Templates, pack: VoicePack,
