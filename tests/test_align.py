@@ -1,0 +1,56 @@
+from dataclasses import replace
+
+from pitbuddy.telemetry.align import LapAligner
+from pitbuddy.telemetry.frame import Frame
+from tests.synthetic import synthetic_session_frames
+
+
+def _shift_counter(frames: list[Frame], boundary_lap: int, shift: int) -> list[Frame]:
+    """boundary_lap이 시작되는 랩 카운터 변화를 shift 프레임만큼 옮긴다(음수 = 일찍)."""
+    i = next(k for k, f in enumerate(frames) if f.lap == boundary_lap)
+    out = list(frames)
+    if shift < 0:
+        for k in range(i + shift, i):
+            out[k] = replace(out[k], lap=boundary_lap)
+    else:
+        for k in range(i, i + shift):
+            out[k] = replace(out[k], lap=boundary_lap - 1)
+    return out
+
+
+def _aligned(frames: list[Frame]) -> list[Frame]:
+    aligner = LapAligner()
+    return [aligner.align(f) for f in frames]
+
+
+def test_normal_session_unchanged() -> None:
+    frames = synthetic_session_frames([{}, {}, {}])
+    assert _aligned(frames) == frames
+
+
+def test_counter_early_or_late_is_realigned() -> None:
+    frames = synthetic_session_frames([{}, {}, {}])
+    for shift in (-3, -1, 1, 3):
+        assert _aligned(_shift_counter(frames, 2, shift)) == frames, shift
+
+
+def test_reset_passes_through() -> None:
+    frames = synthetic_session_frames([{}, {}, {}])
+    reset = [replace(f, lap=1) if f.lap == 3 else f for f in frames]  # 3랩이 1로 리셋
+    assert [f.lap for f in _aligned(reset)] == [f.lap for f in reset]
+
+
+def test_jump_passes_through() -> None:
+    frames = synthetic_session_frames([{}, {}, {}])
+    jumped = [replace(f, lap=7) if f.lap == 3 else f for f in frames]
+    assert [f.lap for f in _aligned(jumped)] == [f.lap for f in jumped]
+
+
+def test_early_counter_without_wrap_is_accepted_after_limit() -> None:
+    # 카운터만 바뀌고 위치는 감싸지 않는 상태가 오래 이어지면(예: 견인) 카운터를 믿는다.
+    lap1 = [f for f in synthetic_session_frames([{}, {}]) if f.lap == 1]
+    base = lap1[-200:]  # 출발선 직전(위치 0.95 이후), 감싸기 전에 끊긴다
+    stuck = [replace(f, lap=2) for f in base[100:]]
+    out = _aligned(base[:100] + stuck)
+    assert out[100].lap == 1  # 처음엔 일찍 바뀐 것으로 본다
+    assert out[-1].lap == 2  # 한도를 넘으면 카운터를 따른다

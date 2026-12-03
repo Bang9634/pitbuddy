@@ -665,36 +665,61 @@ def test_unassemblable_dropped():              # 조각 없음 → 경고, 대�
 
 ```python
 class Player(Protocol):
-    def play(self, audio: np.ndarray, utt: Utterance, at: float) -> None   # at = session_time
-    def busy(self, now: float) -> bool
-    def stop(self, now: float) -> None    # 즉시 멈춤. 기록에는 실제 끝난 시각이 남는다
-class SoundDevicePlayer:   # sounddevice로 비동기 재생
-class LogPlayer:           # 재생 대신 (at, duration, template_id, 시작 pct) 기록, busy는 at+duration 기준
+    # audio: mono int16, VoicePack.SAMPLE_RATE(24kHz). 시각은 모두 session_time(초).
+    def play(self, audio: np.ndarray, utt: Utterance, at: float) -> None
+    def busy(self, now: float) -> bool     # 실제 장치는 출력 상태를 따른다
+    def stop(self, now: float) -> None     # 즉시 멈춤
+    def close(self, now: float) -> None    # 소스 종료 시 재생 중단·기록 확정
+class SoundDevicePlayer:   # sounddevice 비동기 재생. 페이싱은 time.monotonic 절대 마감 기준
+class LogPlayer:           # 재생 대신 기록. busy는 at+duration 기준, stop이면 그 시각에 끝
     log: list[SpokenRecord]
+
 @dataclass(frozen=True)
-class SpokenRecord: at: float; duration: float; template_id: str; start_pct: float; end_pct: float; lap: int
+class SpokenRecord:
+    template_id: str; params: Mapping[str, int | float]; priority: Priority
+    evaluated_lap: int | None; target_lap: int | None   # Message.target_lap(재지정 반영 전)
+    start_time: float; end_time: float                   # session_time. 강제 중단이면 중단 시각
+    start_progress: float; end_progress: float           # 펼친 진행도(lap + pct). 끝은 인접 프레임 사이 보간
+    start_lap: int                                        # 재생이 시작된 랩
+    forced_stop: bool
 
 class Engine:
     def __init__(self, source: TelemetrySource, *, lang: str, pack_dirs: list[Path],
                  track_dirs: list[Path], player: Player, max_per_lap: int = 2,
-                 pace: bool = False) -> None    # pace=True면 session_time에 맞춰 sleep
+                 pace: bool = False) -> None    # pace=True면 time.monotonic 절대 마감으로 session_time에 맞춤
     def run(self) -> None
+    @property
+    def coach(self) -> Coach | None
 ```
 
-엔진은 재생 중 차가 어떤 코너 구간에 들어가면 `Player.stop`을 부른다(코너 안 무발화의 마지막 안전장치). 소스 스트림이 끝나면 세션 상태를 모두 버린다. 엔진 흐름: 트랙 파일을 찾으면(`pitbuddy.track.find_track_file`) 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`(`track_length_m = session.track_length_m`)로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `Coach.feed` → 나온 메시지를 `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. 코너·zone을 정하기 전(첫 유효 랩 전)에는 엔진의 LapSplitter로 첫 유효 랩을 찾는다. 찾으면 `Coach(..., seed=첫 유효 Lap)`로 만들어 그 랩을 레퍼런스로 넣고, LapSplitter 상태(직전 랩 번호, 현재 랩 프레임)를 Coach에 넘긴다. 프레임을 처음부터 쌓아 두지 않는다(피트에 오래 있어도 메모리가 늘지 않게). **코너 안에서는 새 재생도 시작하지 않는다**: 현재 위치가 어떤 코너 구간이면 `Scheduler.tick`을 부르지 않는다(트랙 파일의 zone이 코너와 겹쳐도 안전). `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
+엔진 흐름 (순서 고정):
+1. `session = source.session`을 읽는다(첫 프레임 전에 준비됨). 트랙 파일을 찾는다(`pitbuddy.track.find_track_file`). 음성 팩 폴더가 하나도 없거나 비어 있으면 **시작 오류**(무음 세션과 구분). `--voices` 생략 시 기본 탐색 경로는 `voices/<lang>`.
+2. 모든 프레임은 먼저 `LapAligner.align`(`pitbuddy.telemetry.align`)을 거친다. 이후 모든 단계는 보정된 lap을 쓴다.
+3. 트랙 파일이 없으면 엔진의 `LapSplitter`로 **첫 유효 랩**을 찾는다. 그 랩을 반환한 `feed` 호출에서 splitter는 이미 새 랩 첫 프레임을 저장했으므로, **그 splitter 객체와 첫 유효 랩을 그대로** `Coach(..., seed=, splitter=)`에 넘기고 그 프레임을 Coach에 다시 넣지 않는다. 코너·zone은 그 랩에서 `segment_corners`·`derive_speak_zones`(`session.track_length_m`)로 정해 세션 끝까지 고정. 프레임을 처음부터 쌓지 않는다.
+4. 프레임마다: `Coach.feed` → `Scheduler.submit`. 그리고 **모든 프레임에서** `Scheduler.tick(frame, busy=player.busy(t) or 현재 위치가 코너 구간)`을 부른다(큐 갱신·폐기·재지정은 코너 안에서도 일어나고, 재생 시작만 막힌다). Utterance가 나오면 `VoicePack.assemble`(세션 시작 때 모든 조각을 미리 적재) → `Player.play` → `Coach.mark_spoken(message)`.
+5. 재생 중 차가 코너 구간에 들어가면 `Player.stop`(마지막 안전장치, `forced_stop=True` 기록).
+6. 소스가 끝나면 `Player.close` 후 세션 상태를 모두 버린다.
+
+성능: 60Hz 틱 예산(≈16.7ms) 안에서 동작해야 한다. 음성 조각은 세션 준비 단계에서 모두 적재·검증한다. `compare_laps`의 랩 끝 계산 시간을 테스트에서 재고(긴 합성 랩), 예산을 넘으면 비교용 펼친 위치를 재사용하도록 compare를 최적화하거나 분석을 별도 스레드로 옮긴다(결과 메시지는 최신 위치로 다시 자격 판정).
 
 `pitbuddy replay FILE [--lang ko] [--voices DIR]... [--fast]`: 기본은 실시간 속도로 소리 재생. `--fast`는 sleep 없이 LogPlayer로 돌려 발화 기록 표를 출력.
 
-- [ ] **Step 1: 실패하는 수용 테스트** (합성 세션: 기준 랩 2개 + 코너 2 실수 3랩 + 코너 1·3 실수 2랩)
+- [ ] **Step 1: 실패하는 수용 테스트** (합성 세션: 기준 랩 2개 → 코너별로 **서로 다른 손실**을 넣은 랩들 → 마지막에 평가를 닫고 재생까지 관찰할 정상 후속 랩 2개. 기대값은 합성 생성 조건에서 독립적으로 정한다)
 
 ```python
-def test_never_speaks_inside_corner():     # 모든 SpokenRecord의 [start_pct, end_pct]가 어떤 코너와도 겹치지 않음
-def test_at_most_two_coaching_per_lap():   # lap별 개수 ≤ 2
-def test_no_forced_stops_on_synthetic():   # 합성 세션에서 stop이 한 번도 불리지 않음(여유 규칙이 충분함)
-def test_sf_corner_session_acceptance():   # 출발선 코너가 있는 합성 세션에서도 위 세 조건 성립
-def test_first_valid_lap_becomes_reference(): # 트랙 파일 없는 세션: 엔진의 Coach.reference.number == 첫 유효 랩 번호(2) 이후 더 빠른 랩이 없으면
-def test_no_new_playback_inside_corner():  # 코너와 겹치는 zone을 가진 트랙 파일 → 코너 안에서 시작된 발화 0
-def test_speaks_about_worst_corner():      # 코너 2 실수 랩 다음 랩의 첫 발화 params.corner == 2
+def test_speech_actually_happens():        # 발화 ≥ 1 (무음이면 아래 검사가 모두 의미 없음)
+def test_never_speaks_inside_corner():     # 모든 기록의 [start_progress, end_progress]가 펼친 코너 구간과 겹치지 않음
+def test_at_most_two_coaching_per_lap():   # start_lap별 COACHING 수 ≤ 2. 재지정된 조언과 새 조언이 같은 랩에서 경쟁하는 세션 포함
+def test_cap_setting_one():                # max_per_lap=1 → start_lap별 ≤ 1
+def test_no_forced_stops_on_synthetic():   # 정상 합성에서 forced_stop 0회
+def test_forced_stop_path():               # 직선 끝에서 급가속하는 합성(또는 프레임 누락) → forced_stop 기록, 끝 진행도가 코너 시작 이하
+def test_speaks_about_worst_corner():      # 코너 2(-15m)·코너 3(-6m) 실수 랩 다음 랩의 첫 코칭 params.corner == 2
+def test_sf_corner_session_acceptance():   # 출발선 코너가 있는 합성 세션에서도 위 조건 성립
+def test_counter_skew_session():           # 랩 카운터를 ±2프레임 어긋나게 한 세션 → 발화 기록이 어긋나지 않은 세션과 같음
+def test_first_valid_lap_becomes_reference(): # 트랙 파일 없는 세션: Coach.reference.number == 첫 유효 랩 번호(2), 이후 더 빠른 랩이 없으면
+def test_no_new_playback_inside_corner():  # 메모리에서 코너와 겹치는 zone을 주입(파일 로더는 이를 거부하므로) → 코너 안에서 시작된 발화 0
+def test_missing_voice_pack_is_error():    # 팩 폴더가 없으면 시작 오류
+def test_tick_budget():                    # 긴 합성 랩(8분)의 랩 끝 처리 시간 측정·보고(예산 초과 시 실패)
 def test_replay_fast_cli(tmp_path, capsys):  # 종료코드 0, 출력에 발화 표
 ```
 
