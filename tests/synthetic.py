@@ -7,7 +7,6 @@
 실제로 시간이 는다.
 """
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -130,10 +129,10 @@ def synthetic_lap(
     그 스로틀을 유지한다(속도 곡선은 같음).
     prev/next_는 이웃 랩의 설정(없으면 이 랩과 같음).
     """
-    frames, _ = _lap_frames(
+    frames, _, _ = _lap_frames(
         lap,
         t0,
-        0.0,
+        None,
         brake_shift_m=brake_shift_m,
         min_speed_delta_kmh=min_speed_delta_kmh,
         exit_throttle=exit_throttle,
@@ -149,7 +148,7 @@ def synthetic_lap(
 def _lap_frames(
     lap: int,
     t0: float,
-    phase: float,
+    first_tick: int | None,
     *,
     brake_shift_m: dict[int, float] | None = None,
     min_speed_delta_kmh: dict[int, float] | None = None,
@@ -159,8 +158,12 @@ def _lap_frames(
     corners: Sequence[SyntheticCorner] | None = None,
     prev: dict[str, Any] | None = None,
     next_: dict[str, Any] | None = None,
-) -> tuple[list[Frame], float]:
-    """랩 하나의 프레임과 정확한 랩타임. t0 = 출발선을 지난 시각, 첫 샘플은 t0 + phase."""
+) -> tuple[list[Frame], float, int]:
+    """랩 하나의 (프레임, 정확한 랩타임, 다음 틱).
+
+    t0 = 출발선을 지난 시각. first_tick이 None이면 t0부터 DT 간격(단독 랩). 정수면 세션 시간축의
+    틱 first_tick부터 t0 + 랩타임 전까지의 틱마다 session_time = 틱 × DT로 샘플링한다.
+    """
     me = _LapSettings(brake_shift_m or {}, min_speed_delta_kmh or {}, exit_throttle or {})
 
     def neighbor(kw: dict[str, Any] | None) -> _LapSettings:
@@ -178,17 +181,29 @@ def _lap_frames(
     dist = np.arange(len(speed)) * _DS
     elapsed = np.concatenate([[0.0], np.cumsum(_DS / speed[:-1])])
     lap_time = elapsed[-1] + _DS / speed[-1]
-    times = np.arange(phase, lap_time, DT)
+    if first_tick is None:
+        times = np.arange(0.0, lap_time, DT)
+        stamps = [t0 + float(t) for t in times]
+        next_tick = 0
+    else:
+        ticks: list[int] = []
+        k = first_tick
+        while k * DT - t0 < lap_time:
+            ticks.append(k)
+            k += 1
+        times = np.maximum(np.array([k * DT for k in ticks]) - t0, 0.0)
+        stamps = [k * DT for k in ticks]
+        next_tick = k
 
     frames: list[Frame] = []
-    for t in times:
+    for t, stamp in zip(times, stamps, strict=True):
         d_now = float(np.interp(t, elapsed, dist))
         pct = d_now / TRACK_LENGTH_M
         v = float(np.interp(d_now, dist, speed))
         surface = 0 if off_track and 0.40 <= pct <= 0.42 else 3
         frames.append(
             Frame(
-                session_time=t0 + float(t),
+                session_time=stamp,
                 lap=lap,
                 lap_dist=d_now,
                 lap_dist_pct=pct,
@@ -203,24 +218,24 @@ def _lap_frames(
                 incidents=0,
             )
         )
-    return frames, float(lap_time)
+    return frames, float(lap_time), next_tick
 
 
 def synthetic_session_frames(laps: list[dict[str, Any]]) -> list[Frame]:
     """laps의 각 dict는 synthetic_lap 키워드 인자. 랩 번호는 1부터 이어진다.
 
     세션 전체를 하나의 60Hz 시간축(session_time = k·DT)으로 샘플링한다. 랩 경계에서 샘플 위상이
-    다시 0이 되지 않으므로 출발선을 넘는 창의 시간도 실제 주행처럼 연속이다.
+    다시 0이 되지 않으므로 출발선을 넘는 창의 시간도 실제 주행처럼 연속이다. 정수 틱 커서 하나를
+    이어 쓰므로 각 틱은 정확히 한 번만 나온다.
     """
     frames: list[Frame] = []
     crossing = 0.0  # 출발선을 지난 정확한 시각
+    tick = 0
     for number, kwargs in enumerate(laps, start=1):
         prev = laps[number - 2] if number > 1 else None
         next_ = laps[number] if number < len(laps) else None
-        first_tick = math.ceil(crossing / DT - 1e-9)
-        phase = first_tick * DT - crossing
-        lap_frames, lap_time = _lap_frames(
-            number, crossing, phase, prev=prev, next_=next_, **kwargs
+        lap_frames, lap_time, tick = _lap_frames(
+            number, crossing, tick, prev=prev, next_=next_, **kwargs
         )
         frames += lap_frames
         crossing += lap_time

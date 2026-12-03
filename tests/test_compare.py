@@ -384,3 +384,54 @@ def test_corner_end_exactly_on_next_turn_start() -> None:
     samples = occurrence_samples(laps[1], span, head)
     assert samples[-1] == head[0]
     assert measure_corner(samples, 2, span, 0.0, L) is not None
+
+
+def test_throttle_onset_not_behind_min_speed_point() -> None:
+    # 정점 직후 차가 2m 뒤로 밀린 샘플(스로틀 1.0)을 끼워 넣어도, 시작은 정점 앞으로 가지 않는다.
+    lap = middle_lap()
+    corner = [i for i, f in enumerate(lap.frames) if 0.50 <= f.lap_dist_pct <= 0.60]
+    apex = min(corner, key=lambda i: lap.frames[i].speed)
+    a, b = lap.frames[apex], lap.frames[apex + 1]
+    back = replace(
+        a,
+        session_time=(a.session_time + b.session_time) / 2,
+        lap_dist_pct=a.lap_dist_pct - 2 / L,
+        lap_dist=a.lap_dist - 2,
+        throttle=1.0,
+        speed=a.speed + 0.1,
+    )
+    frames = (*lap.frames[: apex + 1], back, *lap.frames[apex + 1 :])
+    m = measure_corner(
+        occurrence_samples(replace(lap, frames=frames), SPANS[1]), 2, SPANS[1], 0.30, L
+    )
+    assert m is not None
+    assert m.throttle_m == pytest.approx(125, abs=2)
+
+
+def test_non_finite_value_at_search_start_ignored() -> None:
+    # 창 시작이 정확히 샘플 b 위치이고 그 샘플의 브레이크가 inf
+    # → 무시하고 실제 브레이크(1500m)를 찾는다.
+    lap = middle_lap()
+    b = next(i for i, f in enumerate(lap.frames) if f.lap_dist_pct >= 1400 / L)
+    frames = list(lap.frames)
+    frames[b] = replace(frames[b], brake=float("inf"))
+    prev_end = frames[b].lap_dist_pct
+    m = measure_corner(
+        occurrence_samples(replace(lap, frames=tuple(frames)), SPANS[1]), 2, SPANS[1], prev_end, L
+    )
+    assert m is not None
+    assert m.brake_m == pytest.approx(0, abs=SAMPLE_M)
+
+
+def test_window_inside_one_sample_gap() -> None:
+    # 창 [a + 0.2·간격, b]가 샘플 a와 b 사이에 들어가고 코너 끝이 정확히 샘플 b → 측정된다.
+    lap = middle_lap()
+    a = next(i for i, f in enumerate(lap.frames) if f.lap_dist_pct >= 1400 / L) - 1
+    fa, fb = lap.frames[a], lap.frames[a + 1]
+    gap = fb.lap_dist_pct - fa.lap_dist_pct
+    span = CornerSpan(1, fa.lap_dist_pct + 0.3 * gap, fb.lap_dist_pct)
+    prev_end = fa.lap_dist_pct + 0.2 * gap
+    m = measure_corner(occurrence_samples(lap, span), 2, span, prev_end, L)
+    assert m is not None
+    assert m.min_speed == fb.speed
+    assert m.time_in_window == pytest.approx(0.8 * (fb.session_time - fa.session_time), abs=1e-9)

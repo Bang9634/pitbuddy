@@ -131,29 +131,31 @@ def _onset(
     i: int,
     x: float,
     hi: int,
+    x_max: float,
     value: Callable[[Frame], float],
     threshold: float,
 ) -> float | None:
-    """위치 x(샘플 i에 닿거나 i-1과 i 사이)부터 샘플 hi까지 값이 처음 threshold 이상이 되는 위치.
+    """[x, x_max] 안에서 값이 처음 threshold 이상이 되는 위치. x는 샘플 i에 닿거나 i-1과 i 사이.
 
-    x에서 이미 threshold 이상이면 x. 그 뒤 교차 위치는 직전 점과 선형 보간.
-    유한하지 않은 값은 건너뛴다.
+    x에서의 보간 값이 이미 threshold 이상이면 x. 그 뒤 샘플(hi까지) 중 위치가 [x, x_max] 밖이거나
+    값이 유한하지 않은 것은 건너뛰고, 교차 위치는 직전 점과 선형 보간한다(직전 점이 없으면 그 샘플).
     """
     v0 = _value_at(track, i, x, value)
-    if v0 >= threshold:
+    if math.isfinite(v0) and v0 >= threshold:
         return x
-    prev_x, prev_v = x, v0
+    prev: tuple[float, float] | None = (x, v0) if math.isfinite(v0) else None
     first = i + 1 if track.pos[i] == x else i
     for j in range(first, hi + 1):
-        v = value(track.frames[j])
-        if not math.isfinite(v):
-            continue
         u = track.pos[j]
+        v = value(track.frames[j])
+        if not (x <= u <= x_max and math.isfinite(v)):
+            continue
         if v >= threshold:
-            if not math.isfinite(prev_v):
+            if prev is None:
                 return u
-            return prev_x + (threshold - prev_v) / (v - prev_v) * (u - prev_x)
-        prev_x, prev_v = u, v
+            px, pv = prev
+            return px + (threshold - pv) / (v - pv) * (u - px)
+        prev = (u, v)
     return None
 
 
@@ -184,7 +186,7 @@ def measure_corner(
     pos = track.pos
     i0 = _first_at_or_after(pos, w_start)
     i1 = _first_at_or_after(pos, end)
-    if i0 is None or i1 is None or i1 <= i0:
+    if i0 is None or i1 is None or i1 < i0:
         return None
     lo = i0 - 1 if pos[i0] > w_start else i0
     if not window_is_clean(samples[track.orig[lo] : track.orig[i1] + 1]):
@@ -199,10 +201,8 @@ def measure_corner(
         return None
     i_min = min(corner_idx, key=lambda i: track.frames[i].speed)
 
-    brake = _onset(track, i0, w_start, i_min, _brake, BRAKE_ON)
-    throttle = _onset(track, i_min, pos[i_min], i1, _throttle, THROTTLE_ON)
-    if throttle is not None and throttle > end:
-        throttle = None
+    brake = _onset(track, i0, w_start, i_min, pos[i_min], _brake, BRAKE_ON)
+    throttle = _onset(track, i_min, pos[i_min], i1, end, _throttle, THROTTLE_ON)
     duration = _value_at(track, i1, end, _time) - _value_at(track, i0, w_start, _time)
     return CornerMetrics(
         brake_m=None if brake is None else brake - start,
