@@ -11,17 +11,24 @@ from dataclasses import replace
 from pitbuddy.telemetry.frame import Frame
 
 _NEAR_LINE = 0.1  # 출발선 양쪽 이 거리(랩) 안에서만 통과·어긋남으로 본다
+_MAX_SPEED_MPS = 150.0  # 한 틱 이동이 이보다 빠르면 순간이동(견인·리셋)으로 본다
+_MIN_STEP_M = 5.0
 
 
 class LapAligner:
     """프레임을 차례로 받아 frame.lap을 위치 감싸기에 맞춘다(스트림 하나 = 세션 하나).
 
     출발선 통과 = 직전 위치가 1 − 0.1 이상이고 지금 위치가 0.1 미만. 견인처럼 멀리서 뛴 것은
-    통과가 아니다. 위치가 NaN인 프레임은 카운터를 그대로 내고 기준 위치를 비운다.
+    통과가 아니다. 트랙 길이를 주면 한 틱 이동 거리가 물리적으로 가능한지도 본다.
+    위치가 NaN인 프레임은 카운터를 그대로 내고 기준 위치를 비운다. 기준을 새로 잡는 프레임이
+    출발선 직전이면 카운터가 이미 다음 랩으로 바뀌었는지 알 수 없으므로, 다음 통과는 새로 세지 않고
+    카운터를 따른다.
     """
 
-    def __init__(self, max_skew_frames: int = 30) -> None:
+    def __init__(self, max_skew_frames: int = 30, track_length_m: float | None = None) -> None:
         self._max_skew = max_skew_frames
+        self._length = track_length_m if track_length_m and track_length_m > 0 else None
+        self._t: float | None = None
         self._lap: int | None = None  # 마지막으로 내보낸 랩 번호
         self._pct: float | None = None  # 직전 유효 위치(None = 기준 없음)
         self._skew = 0  # 카운터와 다르게 고쳐 낸 연속 프레임 수
@@ -31,7 +38,9 @@ class LapAligner:
         raw, pct = frame.lap, frame.lap_dist_pct
         if pct != pct or self._lap is None or self._pct is None:  # NaN, 첫 프레임, 기준 없음
             return self._emit(frame, raw, valid_pct=pct == pct)
-        crossing = self._pct >= 1.0 - _NEAR_LINE and pct < _NEAR_LINE
+        crossing = (
+            self._pct >= 1.0 - _NEAR_LINE and pct < _NEAR_LINE and self._plausible(pct, frame)
+        )
         if crossing and self._early_accepted:
             expected = self._lap
             self._early_accepted = False
@@ -50,8 +59,24 @@ class LapAligner:
         self._early_accepted = False
         return self._emit(frame, raw)  # 리셋·점프·견인: 그대로
 
+    def _plausible(self, pct: float, frame: Frame) -> bool:
+        """직전 위치에서 지금 위치까지 앞으로 간 거리가 한 틱에 가능한가(트랙 길이를 알 때만)."""
+        if self._length is None or self._pct is None or self._t is None:
+            return True
+        dt = frame.session_time - self._t
+        travel = ((pct - self._pct) % 1.0) * self._length
+        return travel <= max(_MAX_SPEED_MPS * max(dt, 0.0), _MIN_STEP_M)
+
     def _emit(self, frame: Frame, lap: int, *, valid_pct: bool = True) -> Frame:
         self._skew = self._skew + 1 if lap != frame.lap else 0
+        rebaseline = self._pct is None and valid_pct
         self._lap = lap
         self._pct = frame.lap_dist_pct if valid_pct else None
+        self._t = frame.session_time if valid_pct else None
+        if not valid_pct:
+            self._early_accepted = False
+        elif rebaseline:
+            # 출발선 직전에서 기준을 잡으면 카운터가 이미 바뀌었는지 모른다.
+            # 그래서 다음 통과는 새로 세지 않고 카운터를 따른다.
+            self._early_accepted = frame.lap_dist_pct >= 1.0 - _NEAR_LINE
         return frame if lap == frame.lap else replace(frame, lap=lap)

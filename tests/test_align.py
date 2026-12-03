@@ -85,3 +85,47 @@ def test_accepted_early_counter_not_counted_again_at_line() -> None:
     out = _laps(points)
     assert out[-2:] == [2, 2]  # 이미 받아들인 증가를 출발선에서 또 세지 않는다
     assert max(out) == 2
+
+
+def _laps_l(points: list[tuple[int, float]], track_length_m: float | None = 3000.0) -> list[int]:
+    aligner = LapAligner(max_skew_frames=2, track_length_m=track_length_m)
+    return [aligner.align(_f(lap, pct, i / 60)).lap for i, (lap, pct) in enumerate(points)]
+
+
+def test_start_inside_skew_window_counter_already_advanced() -> None:
+    # 녹화가 카운터만 먼저 2로 바뀐 프레임에서 시작: 출발선에서 3을 만들면 안 된다.
+    assert _laps_l([(2, 0.9990), (2, 0.9994), (2, 0.0003), (2, 0.0008)]) == [2, 2, 2, 2]
+
+
+def test_start_inside_skew_window_counter_not_yet_advanced() -> None:
+    assert _laps_l([(1, 0.9990), (1, 0.9994), (2, 0.0003), (2, 0.0008)]) == [1, 1, 2, 2]
+
+
+def test_teleport_near_line_is_not_a_crossing() -> None:
+    # 한 틱에 0.95 → 0.03(3000m 트랙에서 240m): 견인이지 통과가 아니다.
+    assert _laps_l([(2, 0.949), (2, 0.950), (2, 0.030), (2, 0.031)]) == [2, 2, 2, 2]
+
+
+def test_real_crossing_still_counted_with_track_length() -> None:
+    # 기준이 분명한 랩 중간에서 시작해야 늦은 카운터를 보정한다.
+    points = [(1, 0.5), (1, 0.9990), (1, 0.9995), (1, 0.0001), (2, 0.0006)]
+    assert _laps_l(points) == [1, 1, 1, 2, 2]
+
+
+def test_nan_clears_accepted_early_flag() -> None:
+    # 카운터 증가를 일찍 받아들인 뒤 NaN이 통과를 가리면, 다음 랩의 늦은 카운터는 정상 보정된다.
+    points = [
+        (1, 0.990),
+        (2, 0.992),
+        (2, 0.994),
+        (2, 0.996),
+        (2, float("nan")),  # 통과가 NaN에 가림
+        (2, 0.010),
+        (2, 0.500),
+        (2, 0.998),
+        (2, 0.999),
+        (2, 0.0004),
+        (3, 0.0009),
+    ]
+    out = _laps_l(points)
+    assert out[-2:] == [3, 3]  # 다음 통과에서 카운터가 한 프레임 늦어도 3으로 보정
