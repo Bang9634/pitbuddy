@@ -472,3 +472,74 @@ def test_throttle_lift_after_apex_then_reapply_is_onset() -> None:
     )
     assert m is not None
     assert m.throttle_m == pytest.approx(apex_m + 30, abs=SAMPLE_M)
+
+
+def test_crossing_lap_time_ignores_sample_phase() -> None:
+    # 같은 주행의 2·3랩: 마지막−첫 프레임은 샘플 위상에 따라 한 틱까지 다르지만,
+    # 보간한 출발선 통과 시각의 차는 거의 같다.
+    from pitbuddy.analysis.compare import crossing_lap_time
+
+    five = session_laps([{}, {}, {}, {}, {}])
+    t2 = crossing_lap_time(five[1], five[2].frames)
+    t3 = crossing_lap_time(five[2], five[3].frames)
+    assert t2 is not None and t3 is not None
+    assert abs(t3 - t2) < 1e-4
+    assert 47.7 < t2 < 47.85
+
+
+def test_crossing_lap_time_needs_both_crossings() -> None:
+    from pitbuddy.analysis.compare import crossing_lap_time
+
+    laps = session_laps([{}, {}, {}, {}])
+    assert crossing_lap_time(laps[1], ()) is None  # 다음 랩 첫 샘플이 없으면 끝 통과를 모른다
+    assert crossing_lap_time(replace(laps[1], lead_in=()), laps[2].frames) is None
+    # 다음 랩 첫 샘플 하나면 충분하다
+    assert crossing_lap_time(laps[1], laps[2].frames[:1]) == crossing_lap_time(
+        laps[1], laps[2].frames
+    )
+
+
+def test_crossing_lap_time_with_counter_skew() -> None:
+    # 랩 카운터가 출발선보다 2프레임 늦게 바뀌어도(통과 뒤 샘플이 이 랩에 남음) 같은 값.
+    from pitbuddy.analysis.compare import crossing_lap_time
+
+    frames = synthetic_session_frames([{}, {}, {}, {}])
+    base = split_frames(frames)
+    cross = next(i for i in range(1, len(frames)) if frames[i].lap == 3 and frames[i - 1].lap == 2)
+    late = list(frames)
+    for i in (cross, cross + 1):
+        late[i] = replace(late[i], lap=2)
+    skewed = split_frames(late)
+    assert crossing_lap_time(skewed[1], skewed[2].frames) == pytest.approx(
+        crossing_lap_time(base[1], base[2].frames), abs=1e-9
+    )
+
+
+def test_brake_at_window_start_flag() -> None:
+    lap = middle_lap()
+    normal = measure_corner(occurrence_samples(lap, SPANS[1]), 2, SPANS[1], 0.30, L)
+    assert normal is not None and normal.brake_at_window_start is False
+    braking = tuple(replace(f, brake=1.0) if 1340 <= f.lap_dist <= 1500 else f for f in lap.frames)
+    m = measure_corner(
+        occurrence_samples(replace(lap, frames=braking), SPANS[1]), 2, SPANS[1], 0.30, L
+    )
+    assert m is not None and m.brake_at_window_start is True
+    assert m.brake_m == pytest.approx(-150, abs=1e-6)
+    d = compare_laps(replace(lap, frames=braking), lap, SPANS, L)[1]
+    assert d.brake_clamped is True
+    assert compare_laps(lap, lap, SPANS, L)[1].brake_clamped is False
+
+
+def test_corner_end_tracker_uses_unrolled_position() -> None:
+    from pitbuddy.analysis.compare import corner_end_tracker
+
+    laps = session_laps([{"corners": [SF]}] * 4)
+    found = corner_end_tracker(laps[1], SF_SPAN)
+    assert found is not None
+    tracker, end = found
+    # 다음 랩 프레임을 넣으며 끝(0.06)을 처음 지나는 프레임을 찾는다
+    passed = next(
+        f for f in laps[2].frames if (p := tracker.update(f.lap_dist_pct)) is not None and p >= end
+    )
+    assert passed.lap_dist_pct >= 0.06
+    assert passed == next(f for f in laps[2].frames if f.lap_dist_pct >= 0.06)

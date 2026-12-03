@@ -75,9 +75,10 @@ def _voices(args: argparse.Namespace) -> int:
     return 0
 
 
-def _lap_line(lap: "Lap", note: str = "") -> str:
+def _lap_line(lap: "Lap", lap_time: float | None = None, note: str = "") -> str:
     state = "유효" if lap.valid else f"무효({lap.invalid_reason})"
-    return f"랩 {lap.number}  {lap.lap_time:7.3f}s  {state}{note}"
+    shown = lap_time if lap_time is not None else lap.lap_time
+    return f"랩 {lap.number}  {shown:7.3f}s  {state}{note}"
 
 
 def _signed(value: float | None, digits: int) -> str:
@@ -86,20 +87,20 @@ def _signed(value: float | None, digits: int) -> str:
 
 def _delta_table(deltas: "list[CornerDelta]") -> list[str]:
     lines = ["  코너  브레이크(m)  최저속(km/h)  스로틀(m)   손실(s)"]
-    for d in deltas:
+    for d in sorted(deltas, key=lambda d: d.corner):
+        brake = _signed(d.brake_m, 1) + ("*" if d.brake_clamped else "")
         lines.append(
-            f"  {d.corner:>4}  {_signed(d.brake_m, 1):>11}  {_signed(d.min_speed * 3.6, 1):>12}"
+            f"  {d.corner:>4}  {brake:>11}  {_signed(d.min_speed * 3.6, 1):>12}"
             f"  {_signed(d.throttle_m, 1):>9}  {_signed(d.loss_s, 3):>8}"
         )
     return lines
 
 
-def _message_line(frame: "Frame", m: "Message") -> str:
-    params = " ".join(f"{k}={v}" for k, v in m.params.items())
-    return (
-        f"  → 메시지 [랩 {frame.lap} {frame.lap_dist_pct:.3f} 지점] {m.template_id} {params}"
-        f"  대상 랩 {m.target_lap}  {m.strength}"
+def _message_line(m: "Message") -> str:
+    params = " ".join(
+        f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v}" for k, v in m.params.items()
     )
+    return f"  → 메시지 {m.template_id} {params}  대상 랩 {m.target_lap}  {m.strength}"
 
 
 def _corner_lines(corners: "list[CornerSpan]", source: str) -> list[str]:
@@ -112,24 +113,10 @@ def _corner_lines(corners: "list[CornerSpan]", source: str) -> list[str]:
 
 def _analyze(args: argparse.Namespace) -> int:
     from pitbuddy.analysis.coach import Coach
-    from pitbuddy.analysis.compare import compare_laps
     from pitbuddy.analysis.corners import segment_corners
     from pitbuddy.analysis.laps import LapSplitter
     from pitbuddy.telemetry.npz import NpzSource
     from pitbuddy.track import find_track_file
-
-    class RecordingSplitter(LapSplitter):
-        """Coach 안에서 끝난 랩도 출력할 수 있게 낸 Lap을 모아 둔다."""
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.completed: list[Lap] = []
-
-        def feed(self, frame: "Frame") -> "Lap | None":
-            lap = super().feed(frame)
-            if lap is not None:
-                self.completed.append(lap)
-            return lap
 
     path = cast(Path, args.file)
     if path.suffix.lower() == ".ibt":
@@ -150,50 +137,53 @@ def _analyze(args: argparse.Namespace) -> int:
         f"세션: {session.track_name} (track_id {session.track_id}, config {session.track_config!r})"
         f"  길이 {length:.0f}m  차 {session.car_name}"
     )
-    splitter = RecordingSplitter()
+    print("플레이어가 없으므로 고른 메시지는 모두 말한 것으로 본다(강도·반복 억제에 반영).")
+    print("* = 브레이크를 창 시작 전부터 밟고 있어 거리 조언에 쓰지 않음")
+    # TODO(T10): telemetry.align.LapAligner가 들어오면 프레임을 그것으로 정렬한 뒤 넣는다.
+    splitter = LapSplitter()
     coach: Coach | None = None
     corners: list[CornerSpan] = []
     last: Frame | None = None
     for frame in source.frames():
         last = frame
-        if coach is None:
-            lap = splitter.feed(frame)
-            if lap is None:
-                continue
-            splitter.completed.clear()
-            if not lap.valid:
-                print(_lap_line(lap))
-                continue
-            print(_lap_line(lap, "  → 레퍼런스(첫 유효 랩)"))
-            if track is not None:
-                corners = list(track.corners)
-                print("\n".join(_corner_lines(corners, f"트랙 파일 {track.name}")))
-            else:
-                corners = segment_corners(lap, length)
-                print("\n".join(_corner_lines(corners, f"랩 {lap.number}에서 자동 분할")))
-            coach = Coach(corners, length, args.max_per_lap, seed=lap, splitter=splitter)
+        if coach is not None:
+            for m in coach.feed(frame):
+                coach.mark_spoken(m)
             continue
-        before = coach.reference
-        emitted = coach.feed(frame)
-        for lap in splitter.completed:
-            note = ""
-            if lap.valid and coach.reference is lap:
-                note = f"  → 레퍼런스 교체(이전 랩 {before.number if before else '-'})"
-            elif lap.valid and before is not None:
-                note = f"  (레퍼런스 랩 {before.number} 대비)"
-            print(_lap_line(lap, note))
-            if lap.valid and before is not None:
-                print("\n".join(_delta_table(compare_laps(lap, before, corners, length))))
-        splitter.completed.clear()
-        for m in emitted:
-            print(_message_line(frame, m))
+        lap = splitter.feed(frame)
+        if lap is None:
+            continue
+        if not lap.valid:
+            print(_lap_line(lap))
+            continue
+        print(_lap_line(lap, note="  → 레퍼런스(첫 유효 랩)"))
+        if track is not None:
+            corners = list(track.corners)
+            print("\n".join(_corner_lines(corners, f"트랙 파일 {track.name}")))
+        else:
+            corners = segment_corners(lap, length)
+            print("\n".join(_corner_lines(corners, f"랩 {lap.number}에서 자동 분할")))
+        # 인계: 이 랩을 끝낸 프레임은 이미 splitter에 들어갔으므로 다음 프레임부터 Coach에 넣는다.
+        coach = Coach(corners, length, args.max_per_lap, seed=lap, splitter=splitter)
 
+    if coach is not None:
+        refs = {e.reference_number for e in coach.evaluations}
+        final_ref = coach.reference
+        for e in coach.evaluations:
+            note = ""
+            if e.lap.valid and e.reference_number is not None:
+                note = f"  (레퍼런스 랩 {e.reference_number} 대비)"
+            print(_lap_line(e.lap, e.lap_time, note))
+            if e.deltas:
+                print("\n".join(_delta_table(e.deltas)))
+            for m in e.messages:
+                print(_message_line(m))
+            if e.lap.valid and (e.lap.number in refs or e.lap is final_ref):
+                print("  → 레퍼런스가 됨(더 빠른 유효 랩)")
     if last is not None:
         print(f"랩 {last.lap}  미완성(파일 끝) — 평가하지 않음")
     if coach is None:
         print("유효 랩 없음 — 코칭 메시지 없음")
-    elif any(c.end_pct < c.start_pct for c in corners):
-        print("참고: 출발선을 넘는 코너는 표에 없고, 다음 랩에서 코너 끝을 지날 때 평가한다")
     return 0
 
 

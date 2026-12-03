@@ -1,10 +1,11 @@
+import math
 from dataclasses import replace
 from typing import Any
 
 import pytest
 
 from pitbuddy.analysis.coach import MAX_BRAKE_ADVICE_M, Coach
-from pitbuddy.analysis.compare import compare_laps
+from pitbuddy.analysis.compare import compare_laps, crossing_lap_time
 from pitbuddy.analysis.laps import Lap, LapSplitter
 from pitbuddy.geometry import CornerSpan
 from pitbuddy.messages import Message, Priority
@@ -35,13 +36,19 @@ def sf_laps(index: int = 2, n: int = 5, **lap: Any) -> list[dict[str, Any]]:
 
 
 def run(
-    frames: list[Frame], corners: list[CornerSpan], **kwargs: Any
+    frames: list[Frame], corners: list[CornerSpan], *, spoken: bool = True, **kwargs: Any
 ) -> tuple[Coach, list[tuple[Frame, Message]]]:
-    """모든 프레임을 Coach에 넣고 (메시지를 낸 프레임, 메시지) 목록을 돌려준다."""
+    """모든 프레임을 Coach에 넣고 (메시지를 낸 프레임, 메시지) 목록을 돌려준다.
+
+    spoken이면 낸 메시지를 바로 말한 것으로 표시한다(mark_spoken, 플레이어가 곧바로 재생한 경우).
+    """
     coach = Coach(corners, L, **kwargs)
     out: list[tuple[Frame, Message]] = []
     for f in frames:
-        out += [(f, m) for m in coach.feed(f)]
+        for m in coach.feed(f):
+            out.append((f, m))
+            if spoken:
+                coach.mark_spoken(m)
     return coach, out
 
 
@@ -81,15 +88,18 @@ def test_single_mistake_is_light() -> None:
     assert m.priority == Priority.COACHING
     assert m.params["corner"] == 2
     assert m.params["distance_m"] == MAX_BRAKE_ADVICE_M == 10
+    laps = laps_of(frames)
+    delta = compare_laps(laps[2], laps[1], SPANS, L)[1]
+    assert m.params["loss_s"] == delta.loss_s  # 반올림하지 않은 원값(읽을 때 반올림)
     assert 0.05 <= m.params["loss_s"] < 1.0
-    assert m.params["loss_s"] == round(m.params["loss_s"], 2)
     # 3랩이 끝나는 프레임(4랩 첫 프레임)에서 평가, 다음 진입은 4랩
     assert f.lap == 4 and f == next(x for x in frames if x.lap == 4)
     assert m.target_lap == 4
     assert m.corner_start_pct == 0.50
-    lap3 = laps_of(frames)[2]
+    lap3_time = crossing_lap_time(laps[2], [x for x in frames if x.lap == 4])
+    assert lap3_time is not None
     assert m.created_at == f.session_time
-    assert m.expires_at == pytest.approx(f.session_time + 1.5 * lap3.lap_time)
+    assert m.expires_at == pytest.approx(f.session_time + 2.5 * lap3_time)
 
 
 def test_repeated_mistake_is_strong() -> None:
@@ -256,8 +266,8 @@ def test_sf_corner_not_candidate_when_entry_lap_becomes_reference() -> None:
     sf = sf_laps(1, brake_shift_m={1: -20})
     coach, out = run(synthetic_session_frames(sf), SF_SPANS)
     assert out == []
-    # 4랩은 3랩과 같은 주행이라 샘플 위상에 따라 한 틱 빨라 레퍼런스가 될 수도 있다
-    assert coach.reference is not None and coach.reference.number >= 3
+    # 4랩은 3랩과 같은 주행: 보간한 통과 시각으로 재면 차이가 1ms 미만이라 레퍼런스를 유지한다
+    assert coach.reference is not None and coach.reference.number == 3
 
 
 def test_seeded_coach_with_splitter_handoff() -> None:
@@ -320,3 +330,88 @@ def test_pit_before_sf_corner_end_releases_held_messages() -> None:
         out += [(f, m) for m in coach.feed(f)]
     assert [(m.params["corner"], m.template_id) for _, m in out] == [(2, "coach.brake_early")]
     assert out[0][0] == stop[0]
+
+
+def test_strength_and_suppression_follow_spoken_messages() -> None:
+    # 메시지를 냈어도 말하지 않았으면(mark_spoken 없음) 강도·반복 억제에 세지 않는다.
+    frames = synthetic_session_frames([{}, {}, MISTAKE, MISTAKE, MISTAKE, {}])
+    out = by_lap(run(frames, SPANS, spoken=False)[1])
+    assert [m.strength for lap in (4, 5, 6) for m in out[lap]] == ["light", "light", "light"]
+
+
+def test_only_spoken_lap_counts() -> None:
+    # 3랩 평가 메시지만 말하고(4랩 중 재생) 4·5랩 평가 메시지는 말하지 않는다.
+    frames = synthetic_session_frames([{}, {}, MISTAKE, MISTAKE, MISTAKE, {}])
+    coach = Coach(SPANS, L)
+    got: dict[int, list[Message]] = {}
+    for f in frames:
+        for m in coach.feed(f):
+            got.setdefault(f.lap, []).append(m)
+            if f.lap == 4:
+                coach.mark_spoken(m)
+    assert [m.strength for m in got[4]] == ["light"]
+    assert [m.strength for m in got[5]] == ["strong"]
+    # 5랩 평가: 직전 두 유효 랩 중 3랩만 말함 → 억제하지 않고(둘 다 말해야 억제), 강도는 strong
+    assert [m.strength for m in got[6]] == ["strong"]
+
+
+def test_brake_distance_is_floored() -> None:
+    frames = synthetic_session_frames([{}, {}, {"brake_shift_m": {2: -7.6}}, {}])
+    out = messages(frames)
+    laps = laps_of(frames)
+    d = compare_laps(laps[2], laps[1], SPANS, L)[1]
+    assert [m.template_id for m in out] == ["coach.brake_early"]
+    assert out[0].params["distance_m"] == math.floor(min(abs(d.brake_m or 0), 10))
+
+
+def test_brake_already_on_at_window_start_gives_no_brake_advice() -> None:
+    # 3랩: 코너 1 창 시작(450m) 전부터 브레이크(→ 창 시작으로 잘림) + 정점 -2.9km/h(손실 0.06초)
+    frames = synthetic_session_frames([{}, {}, {"min_speed_delta_kmh": {1: -2.9}}, {}])
+    frames = [
+        replace(f, brake=1.0) if f.lap == 3 and 440 <= f.lap_dist <= 600 else f for f in frames
+    ]
+    out = messages(frames)
+    assert [(m.template_id, m.params["corner"]) for m in out] == [("coach.time_loss", 1)]
+
+
+def test_identical_lap_keeps_seed_reference() -> None:
+    frames = synthetic_session_frames([{}, {}, {}, {}, {}])
+    splitter = LapSplitter()
+    for i, f in enumerate(frames):
+        lap = splitter.feed(f)
+        if lap is not None and lap.valid:
+            coach = Coach(SPANS, L, seed=lap, splitter=splitter)
+            for g in frames[i + 1 :]:
+                assert coach.feed(g) == []
+            break
+    else:
+        raise AssertionError("유효 랩 없음")
+    assert coach.reference is not None and coach.reference.number == 2
+
+
+def test_evaluations_record_every_lap_with_late_deltas() -> None:
+    sf = sf_laps(2, brake_shift_m={2: -12, 3: -12})
+    sf[3] = {"corners": SF_CORNERS, "off_track": True}
+    coach, out = run(synthetic_session_frames([*sf, {"corners": SF_CORNERS}]), SF_SPANS)
+    evals = {e.lap.number: e for e in coach.evaluations}
+    assert sorted(evals) == [1, 2, 3, 4, 5]
+    assert evals[1].reference_number is None and evals[1].deltas == []
+    assert evals[2].reference_number is None  # 레퍼런스가 된 랩
+    e3 = evals[3]
+    assert e3.reference_number == 2
+    assert [d.corner for d in e3.deltas] == [1, 2, 3]  # 출발선 코너 델타는 다음 랩에서 붙는다
+    assert e3.messages == [m for _, m in out]
+    assert e3.lap_time is not None and e3.lap_time > 47.7
+    assert evals[4].deltas == [] and evals[4].messages == []  # 무효 랩
+
+
+def test_sf_exit_uses_unrolled_position_with_early_counter() -> None:
+    # 랩 카운터 3→4가 출발선보다 2프레임 일찍 바뀌어도(0.999x 샘플이 4랩 번호), 코너 끝 판정은
+    # 펼친 위치로 한다 → 메시지는 0.06을 처음 지나는 프레임에서.
+    frames = synthetic_session_frames(sf_laps(2, brake_shift_m={3: -12}))
+    cross = next(i for i in range(1, len(frames)) if frames[i].lap == 4 and frames[i - 1].lap == 3)
+    for i in (cross - 2, cross - 1):
+        frames[i] = replace(frames[i], lap=4)
+    out = run(frames, SF_SPANS)[1]
+    assert [(m.params["corner"], m.target_lap) for _, m in out] == [(3, 4)]
+    assert out[0][0] == next(f for f in frames[cross:] if f.lap_dist_pct >= 0.06)

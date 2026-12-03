@@ -28,6 +28,8 @@ class CornerMetrics:
     # 최저속 지점부터 계속 0.90 이상이면(풀 스로틀 코너) None
     throttle_m: float | None
     time_in_window: float  # 창 [시작, 코너 끝] 통과 시간(s), 경계 시각은 보간
+    # 창 시작에서 이미 brake >= 0.10이라 brake_m이 창 시작으로 잘렸는지(실제 시작은 창 앞)
+    brake_at_window_start: bool = False
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,31 @@ class CornerDelta:
     min_speed: float  # lap - ref (m/s)
     throttle_m: float | None  # lap - ref. 양수 = 늦게 밟음
     loss_s: float  # lap - ref. 양수 = 잃음
+    # 어느 한쪽의 브레이크 시작이 창 시작으로 잘렸으면 True(brake_m을 거리 조언에 쓰지 말 것)
+    brake_clamped: bool = False
+
+
+class PositionTracker:
+    """위치(pct)를 바퀴 수와 함께 이어 본다. pct가 0.5 넘게 줄면 다음 바퀴, 0.5 넘게 늘면 이전 바퀴.
+
+    measure_corner·occurrence_samples와 같은 펼치기 규칙이다. 위치 단위는 바퀴(1.0 = 한 바퀴).
+    """
+
+    def __init__(self, turn: int = 0, last_pct: float | None = None) -> None:
+        self.turn = turn
+        self._last = last_pct
+
+    def update(self, pct: float) -> float | None:
+        """pct를 넣고 펼친 위치(바퀴 + pct)를 돌려준다. 유한하지 않은 pct는 무시하고 None."""
+        if not math.isfinite(pct):
+            return None
+        if self._last is not None:
+            if pct - self._last < -0.5:
+                self.turn += 1
+            elif pct - self._last > 0.5:
+                self.turn -= 1
+        self._last = pct
+        return self.turn + pct
 
 
 @dataclass(frozen=True)
@@ -52,22 +79,14 @@ class _Track:
 def _unroll(samples: Sequence[Frame], length: float) -> _Track:
     """위치(pct)로 펼친다. pct가 0.5 넘게 줄면 다음 바퀴, 0.5 넘게 늘면 이전 바퀴."""
     track = _Track([], [], [], [])
-    turn = 0
-    prev: float | None = None
+    tracker = PositionTracker()
     for i, f in enumerate(samples):
-        pct = f.lap_dist_pct
-        if not math.isfinite(pct):
+        if tracker.update(f.lap_dist_pct) is None:
             continue
-        if prev is not None:
-            if pct - prev < -0.5:
-                turn += 1
-            elif pct - prev > 0.5:
-                turn -= 1
         track.frames.append(f)
         track.orig.append(i)
-        track.turns.append(turn)
-        track.pos.append((turn + pct) * length)
-        prev = pct
+        track.turns.append(tracker.turn)
+        track.pos.append((tracker.turn + f.lap_dist_pct) * length)
     return track
 
 
@@ -227,6 +246,7 @@ def measure_corner(
         min_speed=track.frames[i_min].speed,
         throttle_m=None if throttle is None else throttle - start,
         time_in_window=duration,
+        brake_at_window_start=brake is not None and brake == w_start,
     )
 
 
@@ -264,6 +284,7 @@ def _delta(corner: int, lap: CornerMetrics, ref: CornerMetrics) -> CornerDelta:
         min_speed=lap.min_speed - ref.min_speed,
         throttle_m=diff(lap.throttle_m, ref.throttle_m),
         loss_s=lap.time_in_window - ref.time_in_window,
+        brake_clamped=lap.brake_at_window_start or ref.brake_at_window_start,
     )
 
 
@@ -310,3 +331,39 @@ def compare_laps(
         if d is not None:
             deltas.append(d)
     return deltas
+
+
+_CROSSING_CONTEXT = 30  # 출발선 통과를 찾을 때 앞뒤로 볼 샘플 수(랩 카운터 어긋남 대비)
+
+
+def crossing_lap_time(lap: Lap, next_head: Sequence[Frame]) -> float | None:
+    """보간한 출발선 통과 시각으로 잰 랩타임 = 끝 통과 − 시작 통과.
+
+    각 통과 시각은 펼친 위치가 바퀴 경계를 넘는 두 샘플 사이에서 선형 보간한다(lead_in 꼬리와
+    next_head 머리 사용). 샘플 위상과 관계없이 같은 주행이면 같은 값이 나온다. 시작이나 끝 통과를
+    샘플이 감싸지 못하면 None.
+    """
+    samples = lap.lead_in[-_CROSSING_CONTEXT:] + lap.frames + tuple(next_head[:_CROSSING_CONTEXT])
+    track = _unroll(samples, 1.0)
+    turn = _entry_turn(track, lap.number)
+    if turn is None:
+        return None
+    i0 = _first_at_or_after(track.pos, float(turn))
+    i1 = _first_at_or_after(track.pos, float(turn + 1))
+    if i0 is None or i1 is None:
+        return None
+    return _value_at(track, i1, float(turn + 1), _time) - _value_at(track, i0, float(turn), _time)
+
+
+def corner_end_tracker(lap: Lap, span: CornerSpan) -> tuple[PositionTracker, float] | None:
+    """lap에 진입한 span의 끝 위치(바퀴 단위)와, lap.lead_in + lap.frames까지 펼친 추적기.
+
+    다음 랩 프레임의 pct를 추적기에 넣어 돌려받은 위치가 끝 위치 이상이면 코너 끝을 지난 것이다
+    (출발선 직전 샘플이 새 랩 번호를 달고 와도 펼친 위치로 판단한다).
+    """
+    track = _unroll(lap.lead_in + lap.frames, 1.0)
+    turn = _entry_turn(track, lap.number)
+    if turn is None or not track.frames:
+        return None
+    tracker = PositionTracker(track.turns[-1], track.frames[-1].lap_dist_pct)
+    return tracker, _corner_end(turn, span, 1.0)

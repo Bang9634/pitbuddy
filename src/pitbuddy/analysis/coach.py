@@ -3,10 +3,13 @@
 코너 하나의 "발생"은 진입한 랩(entry lap)에 속한다.
 - 일반 코너는 그 랩이 끝날 때(LapSplitter가 Lap을 낼 때) 평가한다.
 - 늦게 끝나는 코너(출발선을 넘는 코너, 끝이 0.99 이상인 코너)는 다음 랩에서 코너 끝을 지나는
-  프레임에서 평가한다(samples = 진입 랩 + 다음 랩의 지금까지 프레임). 레퍼런스 발생은 레퍼런스 랩 +
-  그 다음 랩(완성된 랩)으로 잰다. 그 다음 랩이 아직 없으면 평가하지 않는다.
+  프레임에서 평가한다(samples = 진입 랩 + 다음 랩의 지금까지 프레임). 끝을 지났는지는 펼친 위치로
+  본다. 레퍼런스 발생은 레퍼런스 랩 + 그 다음(이어진) 랩으로 잰다. 그 랩이 없으면 평가하지 않는다.
 - 늦게 끝나는 코너가 있으면 일반 코너 후보를 보류했다가, 늦게 끝나는 코너를 모두 평가한 순간
   (평가할 수 없게 된 순간 포함) 함께 순위를 매겨 한꺼번에 낸다.
+
+랩타임(레퍼런스 판정·만료 시각)은 보간한 출발선 통과 시각의 차(compare.crossing_lap_time)다.
+강도·반복 억제는 실제로 말한 메시지(mark_spoken)로 센다.
 """
 
 import math
@@ -17,7 +20,10 @@ from typing import Literal
 
 from pitbuddy.analysis.compare import (
     CornerDelta,
+    PositionTracker,
     compare_occurrence,
+    corner_end_tracker,
+    crossing_lap_time,
     occurrence_samples,
     previous_end_pct,
 )
@@ -33,11 +39,24 @@ BRAKE_LATE_M = 5.0
 MIN_SPEED_LOW_KMH = -3.0
 THROTTLE_LATE_M = 10.0
 LATE_END_PCT = 0.99  # 끝이 이 이상이면 다음 랩 첫 샘플까지 있어야 잴 수 있다
-EXPIRY_LAPS = 1.5  # expires_at = created_at + 1.5 × 진입 랩의 랩타임 (안전장치)
+EXPIRY_LAPS = 2.5  # expires_at = created_at + 2.5 × 진입 랩 랩타임 (한 번 미룬 메시지도 살아 있게)
+REFERENCE_TIE_S = 1e-3  # 이보다 작은 차이는 같은 랩타임으로 보고 레퍼런스를 유지
 STRONG_COUNT = 2  # 최근 유효 랩 3개(이번 포함) 중 이만큼 이상이면 strong
-HISTORY_LAPS = 2  # 이번 랩 앞의 유효 랩 몇 개를 기억하나
+HISTORY_LAPS = 2  # 이번 랩 앞의 유효 랩 몇 개를 보나
+_RECORDS_KEPT = 6  # mark_spoken이 늦게 와도 찾을 수 있게 보관하는 랩 기록 수
 
 _Key = tuple[int, str]  # (코너 번호, 템플릿 ID)
+
+
+@dataclass
+class LapEvaluation:
+    """끝난 랩 하나의 평가. 출발선 코너 델타와 메시지는 다음 랩에서 붙을 수 있다(같은 객체)."""
+
+    lap: Lap
+    reference_number: int | None  # 비교한 레퍼런스 랩 번호(이 랩이 끝났을 때의 레퍼런스)
+    deltas: list[CornerDelta]
+    messages: list[Message]
+    lap_time: float | None = None  # 보간한 출발선 통과 시각으로 잰 랩타임
 
 
 def _is_pit(frame: Frame) -> bool:
@@ -48,10 +67,20 @@ def _is_late(span: CornerSpan) -> bool:
     return span.end_pct <= span.start_pct or span.end_pct >= LATE_END_PCT
 
 
+def _brake_distance(d: CornerDelta) -> int | None:
+    """브레이크 거리 조언(m): floor(min(|차이|, 10)). 쓸 수 없으면(창 시작에서 잘림, 0m) None."""
+    if d.brake_m is None or d.brake_clamped:
+        return None
+    distance = math.floor(min(abs(d.brake_m), MAX_BRAKE_ADVICE_M))
+    return distance if distance > 0 else None
+
+
 def _template(d: CornerDelta) -> str:
-    if d.brake_m is not None and d.brake_m <= BRAKE_EARLY_M:
+    """유형. 값이 없거나(None) 쓸 수 없는 항목의 검사는 건너뛴다."""
+    distance = _brake_distance(d)
+    if distance is not None and d.brake_m is not None and d.brake_m <= BRAKE_EARLY_M:
         return "coach.brake_early"
-    if d.brake_m is not None and d.brake_m >= BRAKE_LATE_M:
+    if distance is not None and d.brake_m is not None and d.brake_m >= BRAKE_LATE_M:
         return "coach.brake_late"
     if d.min_speed * 3.6 <= MIN_SPEED_LOW_KMH:
         return "coach.min_speed_low"
@@ -61,9 +90,12 @@ def _template(d: CornerDelta) -> str:
 
 
 def _params(template_id: str, d: CornerDelta) -> dict[str, int | float]:
-    params: dict[str, int | float] = {"corner": d.corner, "loss_s": round(d.loss_s, 2)}
-    if template_id in ("coach.brake_early", "coach.brake_late") and d.brake_m is not None:
-        params["distance_m"] = min(round(abs(d.brake_m)), MAX_BRAKE_ADVICE_M)
+    # loss_s는 원값(읽는 쪽이 반올림한다). 정수 파라미터는 여기서 한 번만 정한다.
+    params: dict[str, int | float] = {"corner": d.corner, "loss_s": d.loss_s}
+    if template_id in ("coach.brake_early", "coach.brake_late"):
+        distance = _brake_distance(d)
+        assert distance is not None
+        params["distance_m"] = distance
     elif template_id == "coach.throttle_late" and d.throttle_m is not None:
         params["distance_m"] = round(d.throttle_m)
     elif template_id == "coach.min_speed_low":
@@ -73,19 +105,21 @@ def _params(template_id: str, d: CornerDelta) -> dict[str, int | float]:
 
 @dataclass
 class _LapRecord:
-    occurred: set[_Key]  # 후보가 된 (코너, 유형)
-    said: set[_Key]  # 실제로 낸 (코너, 유형)
+    """유효 랩 하나에서 낸 메시지와 그중 실제로 말한 (코너, 유형)."""
+
+    emitted: list[Message] = field(default_factory=list[Message])
+    said: set[_Key] = field(default_factory=set[_Key])
 
 
 @dataclass
 class _Pending:
     """늦게 끝나는 코너의 평가를 기다리는 유효 랩."""
 
-    lap: Lap
+    evaluation: LapEvaluation
     ref: Lap
     ref_next: Lap | None
-    deltas: list[CornerDelta]
-    late: list[CornerSpan]
+    late: list[tuple[CornerSpan, float]]  # (코너, 펼친 끝 위치)
+    tracker: PositionTracker | None
     head: list[Frame] = field(default_factory=list[Frame])
 
 
@@ -98,18 +132,25 @@ class Coach:
         seed: Lap | None = None,
         splitter: LapSplitter | None = None,
     ) -> None:
-        """seed: 레퍼런스로 넣을 유효 랩. splitter: 이어서 쓸 LapSplitter(엔진이 첫 유효 랩을
-        찾을 때 쓰던 것). seed와 함께 넘기면 seed 다음 랩의 프레임부터 feed한다."""
+        """corners로 코칭한다. 프레임은 feed로 넣는다.
+
+        인계(엔진): 엔진은 자기 LapSplitter에 프레임을 넣다가 첫 유효 랩이 나오면 (그 랩을 끝낸
+        프레임 f는 이미 splitter에 들어가 있다) Coach(..., seed=그 랩, splitter=그 splitter)를
+        만들고 **f 다음 프레임부터** feed한다(f를 다시 넣지 않는다). seed는 레퍼런스가 되고,
+        seed의 랩타임(출발선 통과 보간)은 seed 다음 랩이 끝날 때 그 랩의 첫 샘플로 계산한다.
+        """
         self._corners = list(corners)
         self._by_number = {c.number: c for c in self._corners}
         self._length = track_length_m
         self._max_per_lap = max_per_lap
         self._splitter = splitter if splitter is not None else LapSplitter()
         self._reference = seed
+        self._ref_time: float | None = None  # 레퍼런스 랩타임(출발선 통과 보간)
         self._ref_next: Lap | None = None  # 레퍼런스 바로 다음(이어진) 랩
         self._pending: _Pending | None = None
-        self._history: deque[_LapRecord] = deque(maxlen=HISTORY_LAPS)
-        # 진행도 = frame.lap + _turn + pct. 랩 카운터와 출발선 통과가 어긋나도 위치를 이어 본다.
+        self._records: deque[_LapRecord] = deque(maxlen=_RECORDS_KEPT)  # 유효 랩만
+        self.evaluations: list[LapEvaluation] = []
+        # 진행도 = frame.lap + _turn + pct (target_lap 계산용). 랩 카운터 어긋남을 보정한다.
         self._progress_lap: int | None = None
         self._turn = 0
         self._last_pct: float | None = None
@@ -117,6 +158,13 @@ class Coach:
     @property
     def reference(self) -> Lap | None:
         return self._reference
+
+    def mark_spoken(self, message: Message) -> None:
+        """message 재생을 시작했다(엔진이 호출). 강도·반복 억제는 말한 메시지만 센다."""
+        for record in reversed(self._records):
+            if any(m is message or m == message for m in record.emitted):
+                record.said.add((int(message.params["corner"]), message.template_id))
+                return
 
     def feed(self, frame: Frame) -> list[Message]:
         progress = self._progress(frame)
@@ -127,12 +175,13 @@ class Coach:
                 # 진입 랩 다음 랩이 끝날 때까지 평가하지 못한 코너: 그 랩 전체로 마지막 평가.
                 out += self._resolve(lap.frames, frame, progress, final=True)
             out += self._on_lap(lap, frame, progress)
-        if self._pending is not None:
-            self._pending.head.append(frame)
+        pending = self._pending
+        if pending is not None:
+            pending.head.append(frame)
+            pos = pending.tracker.update(frame.lap_dist_pct) if pending.tracker else None
             # 피트 프레임이 끼면 아직 끝을 지나지 않은 코너의 창은 어차피 깨끗하지 않다. 여기서 바로
             # 정리해 피트 정차 동안 머리 프레임이 쌓이지 않게 한다.
-            final = _is_pit(frame)
-            out += self._resolve(self._pending.head, frame, progress, final=final)
+            out += self._resolve(pending.head, frame, progress, final=_is_pit(frame), pos=pos)
         return out
 
     def _progress(self, frame: Frame) -> float:
@@ -150,22 +199,10 @@ class Coach:
         self._last_pct = pct
         return frame.lap + self._turn + pct
 
-    def _on_lap(self, lap: Lap, frame: Frame, progress: float) -> list[Message]:
-        ref = self._reference
-        if ref is not None and lap.number == ref.number + 1 and lap.lead_in:
-            self._ref_next = lap
-        if not lap.valid:
-            return []
-        if ref is None or lap.lap_time < ref.lap_time:
-            self._reference = lap
-            self._ref_next = None
-            self._history.append(_LapRecord(set(), set()))
-            return []
+    def _ordinary_deltas(self, lap: Lap, ref: Lap) -> list[CornerDelta]:
         deltas: list[CornerDelta] = []
-        late: list[CornerSpan] = []
         for span in self._corners:
             if _is_late(span):
-                late.append(span)
                 continue
             d = compare_occurrence(
                 occurrence_samples(lap, span),
@@ -178,42 +215,83 @@ class Coach:
             )
             if d is not None:
                 deltas.append(d)
+        return deltas
+
+    def _on_lap(self, lap: Lap, frame: Frame, progress: float) -> list[Message]:
+        ref = self._reference
+        if ref is not None and lap.number == ref.number + 1 and lap.lead_in:
+            self._ref_next = lap
+            if self._ref_time is None:  # seed: 다음 랩 첫 샘플로 끝 통과를 안다
+                self._ref_time = crossing_lap_time(ref, lap.frames) or ref.lap_time
+        lap_time = crossing_lap_time(lap, (frame,))
+        evaluation = LapEvaluation(lap, ref.number if ref else None, [], [], lap_time)
+        self.evaluations.append(evaluation)
+        if not lap.valid:
+            return []
+        time = lap_time if lap_time is not None else lap.lap_time
+        if ref is None:
+            self._set_reference(lap, time)
+            return []
+        evaluation.deltas.extend(self._ordinary_deltas(lap, ref))
+        ref_time = self._ref_time if self._ref_time is not None else ref.lap_time
+        if time < ref_time - REFERENCE_TIE_S:
+            self._set_reference(lap, time)
+            return []
+        late = [s for s in self._corners if _is_late(s)]
         if not late:
-            return self._select(lap, deltas, frame, progress)
-        self._pending = _Pending(lap, ref, self._ref_next, deltas, late)
+            return self._select(evaluation, frame, progress)
+        tracker: PositionTracker | None = None
+        ends: list[tuple[CornerSpan, float]] = []
+        for span in late:
+            found = corner_end_tracker(lap, span)
+            if found is None:
+                continue  # 진입 바퀴를 모름: 이 코너는 평가하지 않는다
+            tracker = tracker or found[0]
+            ends.append((span, found[1]))
+        self._pending = _Pending(evaluation, ref, self._ref_next, ends, tracker)
         return []
 
+    def _set_reference(self, lap: Lap, time: float) -> None:
+        self._reference = lap
+        self._ref_time = time
+        self._ref_next = None
+        self._records.append(_LapRecord())  # 레퍼런스가 된 유효 랩도 "최근 유효 랩"에 든다
+
     def _resolve(
-        self, head: Sequence[Frame], frame: Frame, progress: float, *, final: bool
+        self,
+        head: Sequence[Frame],
+        frame: Frame,
+        progress: float,
+        *,
+        final: bool,
+        pos: float | None = None,
     ) -> list[Message]:
         """보류 중인 랩의 늦게 끝나는 코너 중 끝을 지난 것(final이면 전부)을 평가한다."""
         pending = self._pending
         assert pending is not None
-        lap = pending.lap
-        remaining: list[CornerSpan] = []
-        for span in pending.late:
-            wraps = span.end_pct <= span.start_pct
-            end_progress = lap.number + (1 if wraps else 0) + span.end_pct
-            if not final and progress < end_progress:
-                remaining.append(span)
+        remaining: list[tuple[CornerSpan, float]] = []
+        for span, end in pending.late:
+            if not final and (pos is None or pos < end):
+                remaining.append((span, end))
                 continue
             d = self._late_delta(pending, span, head)
             if d is not None:
-                pending.deltas.append(d)
+                pending.evaluation.deltas.append(d)
         pending.late = remaining
         if remaining:
             return []
         self._pending = None
-        return self._select(lap, pending.deltas, frame, progress)
+        return self._select(pending.evaluation, frame, progress)
 
     def _late_delta(
         self, pending: _Pending, span: CornerSpan, head: Sequence[Frame]
     ) -> CornerDelta | None:
         if pending.ref_next is None:
-            return None  # 레퍼런스 발생을 잴 다음 랩 머리가 없다
+            return None  # 레퍼런스 발생을 잴 다음 랩이 없다
+        lap = pending.evaluation.lap
         return compare_occurrence(
-            occurrence_samples(pending.lap, span, head),
-            pending.lap.number,
+            occurrence_samples(lap, span, head),
+            lap.number,
             occurrence_samples(pending.ref, span, pending.ref_next.frames),
             pending.ref.number,
             span,
@@ -221,28 +299,30 @@ class Coach:
             self._length,
         )
 
-    def _select(
-        self, lap: Lap, deltas: list[CornerDelta], frame: Frame, progress: float
-    ) -> list[Message]:
+    def _select(self, evaluation: LapEvaluation, frame: Frame, progress: float) -> list[Message]:
         """정책 3~7: 후보 → 유형 → 강도 → 반복 억제 → 손실 순 상위 → 메시지."""
-        candidates = [(d, _template(d)) for d in deltas if d.loss_s >= MIN_LOSS_S]
-        previous = list(self._history)
-        occurred = {(d.corner, t) for d, t in candidates}
+        candidates = [(d, _template(d)) for d in evaluation.deltas if d.loss_s >= MIN_LOSS_S]
+        previous = list(self._records)[-HISTORY_LAPS:]
         kept: list[tuple[CornerDelta, str, Literal["light", "strong"]]] = []
         for d, t in candidates:
             key = (d.corner, t)
             if len(previous) == HISTORY_LAPS and all(key in r.said for r in previous):
-                continue
-            count = 1 + sum(key in r.occurred for r in previous)
+                continue  # 직전 두 유효 랩에서 연속으로 말했다
+            count = 1 + sum(key in r.said for r in previous)
             kept.append((d, t, "strong" if count >= STRONG_COUNT else "light"))
         kept.sort(key=lambda c: (-c[0].loss_s, c[0].corner))
-        chosen = kept[: self._max_per_lap]
-        self._history.append(_LapRecord(occurred, {(d.corner, t) for d, t, _ in chosen}))
-        return [self._message(lap, d, t, strength, frame, progress) for d, t, strength in chosen]
+        lap_time = evaluation.lap_time or evaluation.lap.lap_time
+        messages = [
+            self._message(lap_time, d, t, strength, frame, progress)
+            for d, t, strength in kept[: self._max_per_lap]
+        ]
+        evaluation.messages.extend(messages)
+        self._records.append(_LapRecord(emitted=list(messages)))
+        return messages
 
     def _message(
         self,
-        lap: Lap,
+        lap_time: float,
         d: CornerDelta,
         template_id: str,
         strength: Literal["light", "strong"],
@@ -258,7 +338,7 @@ class Coach:
             priority=Priority.COACHING,
             strength=strength,
             created_at=frame.session_time,
-            expires_at=frame.session_time + EXPIRY_LAPS * lap.lap_time,
+            expires_at=frame.session_time + EXPIRY_LAPS * lap_time,
             corner_start_pct=span.start_pct,
             target_lap=target_lap,
         )
