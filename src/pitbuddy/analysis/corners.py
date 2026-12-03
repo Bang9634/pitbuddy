@@ -111,11 +111,15 @@ def _entry(r: _Resampled, lo: int, minimum: int) -> int:
 
 
 def _exit(r: _Resampled, minimum: int, hi: int) -> int:
-    """[minimum, hi]에서 풀 스로틀이고 핸들이 곧은 첫 지점. 없으면 hi(다음 속도 극대점)."""
-    window = slice(minimum, hi + 1)
+    """(minimum, hi]에서 풀 스로틀이고 핸들이 곧은 첫 지점. 없으면 hi(다음 속도 극대점).
+
+    끝은 항상 최저속 지점보다 뒤라서 반개구간 [시작, 끝)이 최저속 지점을 포함한다.
+    """
+    hi = max(hi, minimum + 1)
+    window = slice(minimum + 1, hi + 1)
     ok = (r.throttle[window] >= FULL_THROTTLE) & (np.abs(r.steering[window]) < STRAIGHT_STEERING)
     hits = np.flatnonzero(ok)
-    return minimum + int(hits[0]) if hits.size else hi
+    return minimum + 1 + int(hits[0]) if hits.size else hi
 
 
 def segment_corners(lap: Lap, track_length_m: float) -> list[CornerSpan]:

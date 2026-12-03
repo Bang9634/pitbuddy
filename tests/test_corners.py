@@ -170,9 +170,13 @@ def test_segment_is_deterministic() -> None:
     assert segment_corners(lap, L) == segment_corners(lap, L)
 
 
-def profile_lap(knots: list[tuple[float, float]], brake: float = 0.0) -> Lap:
-    """(거리 m, 속도 m/s) 꺾은선 속도로 만든 랩. 조향 0, 브레이크는 상수,
-    최고 속도 미만에서는 스로틀 0.5(부분 스로틀), 최고 속도에서는 1.0."""
+def profile_lap(
+    knots: list[tuple[float, float]], brake: float = 0.0, throttle: float | None = None
+) -> Lap:
+    """(거리 m, 속도 m/s) 꺾은선 속도로 만든 랩. 조향 0, 브레이크는 상수.
+
+    스로틀은 throttle을 주면 그 상수, 아니면 최고 속도 미만에서 0.5(부분 스로틀), 최고 속도에서 1.0.
+    """
     d = np.arange(0.0, L, 0.5)
     v = np.interp(d, [k[0] for k in knots], [k[1] for k in knots])
     top = max(k[1] for k in knots)
@@ -184,7 +188,7 @@ def profile_lap(knots: list[tuple[float, float]], brake: float = 0.0) -> Lap:
             lap_dist=float(d[i]),
             lap_dist_pct=float(d[i] / L),
             speed=float(v[i]),
-            throttle=1.0 if v[i] >= top - 1e-9 else 0.5,
+            throttle=throttle if throttle is not None else (1.0 if v[i] >= top - 1e-9 else 0.5),
             brake=brake,
             steering=0.0,
             gear=4,
@@ -254,3 +258,13 @@ def test_speak_zone_clipped_to_exact_corner_start() -> None:
     assert z.end_pct == pytest.approx(0.2001, abs=1e-12)
     assert 0.3001 <= z.start_pct <= 0.3001 + 2 * M
     assert not overlaps(z.start_pct, z.end_pct, corner.start_pct, corner.end_pct)
+
+
+def test_span_contains_minimum_when_exit_conditions_hold_at_minimum() -> None:
+    # 최저속 지점(1500m)에서 이미 풀 스로틀·핸들 곧음 → 끝은 최저속 지점 뒤여야 구간에 포함된다.
+    lap = profile_lap([(0, 70), (1300, 70), (1500, 40), (1700, 70), (L, 70)], throttle=1.0)
+    corners = segment_corners(lap, L)
+    assert len(corners) == 1
+    c = corners[0]
+    assert pct_in_span(1500 / L, c.start_pct, c.end_pct)
+    assert c.end_pct * L == pytest.approx(1501.0, abs=0.5)

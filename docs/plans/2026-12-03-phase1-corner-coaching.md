@@ -293,8 +293,9 @@ class TrackFile:
     corners: list[CornerSpan]; speak_zones: list[SpeakZone]
 def load_track_file(path: Path) -> TrackFile
 def find_track_file(session: SessionInfo, dirs: list[Path]) -> TrackFile | None   # track_id+config 일치
-# find_track_file은 본문 검증 전에 머리(track_id·config)로 트랙을 정한다. 다른 트랙 파일은 깨져도 건너뛰고,
-# 이 트랙 파일이 잘못되었으면 파일 경로를 담은 ValueError. load_track_file 검증: 필수 키·형식, 코너 번호 1..n,
+# find_track_file: 읽고 검증한 파일은 track_id·config가 세션과 같을 때만 쓴다. 검증에 실패한 파일은 머리
+# (track_id·config 줄)로 이 트랙 파일인지 판단해 그렇다면(또는 track_id를 읽을 수 없으면) 파일 경로를 담은
+# ValueError, 다른 트랙 파일이면 건너뛴다. load_track_file 검증: 필수 키·형식, 코너 번호 1..n,
 # pct ∈ [0, 1), 길이 0 구간 없음, 코너끼리·발화 구간과 코너가 겹치지 않음(출발선 감싸기 포함).
 ```
 

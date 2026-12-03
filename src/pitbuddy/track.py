@@ -14,6 +14,7 @@ from pitbuddy.telemetry.frame import SessionInfo
 TRACK_FILE_SUFFIXES = (".yaml", ".yml")
 _HEADER_LINE = re.compile(r"^(track_id|config)\s*:(.*)$")
 _MISSING = object()
+_UNREADABLE = object()
 
 
 @dataclass(frozen=True)
@@ -104,10 +105,13 @@ def _validate(corners: list[CornerSpan], zones: list[SpeakZone], where: str) -> 
 
 
 def load_track_file(path: Path) -> TrackFile:
-    """트랙 파일을 읽고 검증한다. 형식·값이 잘못되면 ValueError(무엇이 잘못됐는지 포함)."""
+    """트랙 파일을 읽고 검증한다.
+
+    형식·값이 잘못되면 파일 경로와 무엇이 잘못됐는지 담은 ValueError.
+    """
     try:
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.YAMLError as e:
+    except Exception as e:  # YAMLError뿐 아니라 스칼라 변환 오류(잘못된 날짜 등)도
         raise ValueError(f"{path}: YAML을 읽을 수 없습니다: {e}") from e
     return _parse(data, str(path))
 
@@ -121,9 +125,9 @@ def _candidates(dirs: list[Path]) -> list[Path]:
 
 
 def _header(text: str) -> dict[str, object]:
-    """본문을 YAML로 읽기 전에 최상위 track_id·config 줄만 읽는다.
+    """최상위 track_id·config 줄만 읽는다. 값을 읽을 수 없으면 _UNREADABLE.
 
-    본문이 깨져 있어도 어느 트랙의 파일인지 알 수 있다.
+    전체 파싱에 실패한 파일이 이 세션의 트랙 파일인지(오류를 낼지 건너뛸지) 정할 때만 쓴다.
     """
     found: dict[str, object] = {}
     for line in text.splitlines():
@@ -132,36 +136,48 @@ def _header(text: str) -> dict[str, object]:
             continue
         try:
             found[m.group(1)] = yaml.safe_load(m.group(2))
-        except yaml.YAMLError:
-            found[m.group(1)] = m.group(2).strip()
+        except Exception:  # YAMLError, 잘못된 날짜의 ValueError 등
+            found[m.group(1)] = _UNREADABLE
     return found
 
 
-def _is_for(header: dict[str, object], session: SessionInfo) -> bool:
-    """이 세션의 트랙 파일인지. track_id는 따옴표로 감싸도 같은 값이면 일치로 본다(검증에서 거부).
+def _might_be_ours(header: dict[str, object], session: SessionInfo) -> bool:
+    """읽지 못한 파일이 이 세션의 트랙 파일일 수 있는지.
 
-    config가 없거나 문자열이 아니면 어느 config인지 모르므로 일치로 보고 검증에서 거부한다.
+    track_id가 없으면 트랙 파일이 아니고, 읽을 수 있는데 다르면 다른 트랙의 파일이다. track_id를
+    읽을 수 없으면 알 수 없으므로 우리 파일로 본다. config는 문자열로 읽혔고 다를 때만
+    다른 레이아웃.
+    track_id는 따옴표로 감싼 같은 값도 우리 파일로 본다(검증에서 형식 오류).
     """
     track_id = header.get("track_id", _MISSING)
-    if track_id is _MISSING or isinstance(track_id, bool):
+    if track_id is _MISSING:
         return False
-    if str(track_id).strip() != str(session.track_id):
+    if track_id is not _UNREADABLE and (
+        isinstance(track_id, bool) or str(track_id).strip() != str(session.track_id)
+    ):
         return False
     config = header.get("config", _MISSING)
     return config == session.track_config if isinstance(config, str) else True
 
 
 def find_track_file(session: SessionInfo, dirs: list[Path]) -> TrackFile | None:
-    """dirs 순서대로(폴더 안은 파일 이름 순) track_id와 config가 같은 첫 파일.
+    """dirs 순서대로(폴더 안은 파일 이름 순) track_id와 config가 세션과 같은 첫 파일.
 
-    본문을 검증하기 전에 머리(track_id·config)로 어느 트랙인지 먼저 정한다. 다른 트랙의 파일은
-    깨져 있어도 건너뛰고, 이 트랙의 파일이 잘못되었으면 파일 경로를 담은 ValueError.
+    읽고 검증한 파일은 track_id·config를 확인해 다르면 건너뛴다. 검증에 실패한 파일은 머리
+    (track_id·config 줄)로 우리 파일인지 판단해, 그렇다면 파일 경로를 담은 ValueError를 내고
+    아니면 건너뛴다. 읽을 수 없는 파일(권한·인코딩)은 건너뛴다.
     """
     for path in _candidates(dirs):
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        if _is_for(_header(text), session):
-            return load_track_file(path)
+        try:
+            track = load_track_file(path)
+        except ValueError:
+            if _might_be_ours(_header(text), session):
+                raise
+            continue
+        if track.track_id == session.track_id and track.config == session.track_config:
+            return track
     return None

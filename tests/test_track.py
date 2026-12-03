@@ -59,7 +59,7 @@ def test_find_track_file_first_dir_wins(tmp_path: Path) -> None:
 
 
 def test_find_track_file_ignores_other_tracks_broken_files(tmp_path: Path) -> None:
-    write(tmp_path / "a_broken.yaml", "track_id: [unclosed\n")
+    write(tmp_path / "a_no_id.yaml", "name: notes\ncorners: [unclosed\n")
     write(tmp_path / "b_other.yaml", TRACK_YAML.replace("999999", "5").replace("0.30", "0.10"))
     write(tmp_path / "c_list.yaml", "- 1\n- 2\n")
     write(tmp_path / "d.yaml", TRACK_YAML)
@@ -178,3 +178,42 @@ def test_other_track_with_broken_body_skipped(tmp_path: Path) -> None:
     write(tmp_path / "b_oval.yaml", other_config)
     write(tmp_path / "c.yaml", TRACK_YAML)
     assert find_track_file(synthetic_session(), [tmp_path]) == EXPECTED
+
+
+def test_quoted_config_key_of_other_layout_not_returned(tmp_path: Path) -> None:
+    # 따옴표로 감싼 키는 머리 정규식에 안 잡히지만, 전체를 읽은 뒤 config를 확인해 건너뛴다.
+    oval = TRACK_YAML.replace('config: ""', '"config": Oval')
+    write(tmp_path / "a_oval.yaml", oval)
+    assert find_track_file(synthetic_session(), [tmp_path]) is None
+    write(tmp_path / "b_road.yaml", TRACK_YAML)
+    assert find_track_file(synthetic_session(), [tmp_path]) == EXPECTED
+
+
+def test_quoted_track_id_key_of_other_track_not_returned(tmp_path: Path) -> None:
+    write(tmp_path / "a.yaml", TRACK_YAML.replace("track_id: 999999", '"track_id": 5'))
+    assert find_track_file(synthetic_session(), [tmp_path]) is None
+
+
+def test_bad_header_scalar_of_other_track_skipped(tmp_path: Path) -> None:
+    # 2026-02-30은 PyYAML이 날짜로 바꾸다 ValueError를 낸다(YAMLError 아님).
+    write(tmp_path / "a.yaml", TRACK_YAML.replace("999999", "5").replace('""', "2026-02-30"))
+    write(tmp_path / "b.yaml", TRACK_YAML)
+    assert find_track_file(synthetic_session(), [tmp_path]) == EXPECTED
+
+
+def test_bad_header_scalar_of_this_track_raises(tmp_path: Path) -> None:
+    write(tmp_path / "mine.yaml", TRACK_YAML.replace('""', "2026-02-30"))
+    with pytest.raises(ValueError, match="mine.yaml"):
+        find_track_file(synthetic_session(), [tmp_path])
+
+
+def test_unparseable_track_id_raises(tmp_path: Path) -> None:
+    write(tmp_path / "mine.yaml", "track_id: [unclosed\n")
+    with pytest.raises(ValueError, match="mine.yaml"):
+        find_track_file(synthetic_session(), [tmp_path])
+
+
+def test_load_track_file_bad_scalar_names_file(tmp_path: Path) -> None:
+    path = write(tmp_path / "mine.yaml", TRACK_YAML.replace('""', "2026-02-30"))
+    with pytest.raises(ValueError, match="mine.yaml"):
+        load_track_file(path)
