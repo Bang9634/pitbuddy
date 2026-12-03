@@ -12,6 +12,7 @@ from pitbuddy import __version__
 if TYPE_CHECKING:
     from pitbuddy.analysis.compare import CornerDelta
     from pitbuddy.analysis.laps import Lap
+    from pitbuddy.engine import SpokenRecord
     from pitbuddy.geometry import CornerSpan
     from pitbuddy.messages import Message
     from pitbuddy.telemetry.frame import Frame
@@ -42,6 +43,21 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--track-dir", type=Path, help="트랙 파일(YAML)을 찾을 폴더")
     analyze.add_argument(
         "--max-per-lap", type=int, choices=[1, 2], default=2, help="랩당 메시지 수"
+    )
+
+    replay = commands.add_parser("replay", help="녹화 파일을 재생하며 코칭을 실제로 말한다")
+    replay.add_argument("file", type=Path, help=".npz 녹화 파일 (.ibt는 아직 미지원)")
+    replay.add_argument("--lang", choices=["ko", "en"], default="ko")
+    replay.add_argument(
+        "--voices",
+        type=Path,
+        action="append",
+        help="음성 팩 폴더(여러 번 지정하면 앞 폴더 우선). 생략하면 voices/<lang>",
+    )
+    replay.add_argument("--track-dir", type=Path, help="트랙 파일(YAML)을 찾을 폴더")
+    replay.add_argument("--max-per-lap", type=int, choices=[1, 2], default=2, help="랩당 코칭 수")
+    replay.add_argument(
+        "--fast", action="store_true", help="소리 없이 기다리지 않고 돌려 발화 기록 표만 출력"
     )
     return parser
 
@@ -196,6 +212,81 @@ def _analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def _record_lines(records: "list[SpokenRecord]") -> list[str]:
+    lines = [f"발화 {len(records)}개"]
+    if not records:
+        return lines
+    lines.append("  재생 랩  시작(s)    끝(s)  진행도(시작→끝)    평가 랩  대상 랩  중단  대사")
+    for r in records:
+        params = " ".join(
+            f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v}" for k, v in r.params.items()
+        )
+        lines.append(
+            f"  {r.start_lap:>7}  {r.start_time:7.2f}  {r.end_time:7.2f}"
+            f"  {r.start_progress:7.3f}→{r.end_progress:7.3f}"
+            f"  {r.evaluated_lap if r.evaluated_lap is not None else '—':>7}"
+            f"  {r.target_lap if r.target_lap is not None else '—':>7}"
+            f"  {'예' if r.forced_stop else '':>4}  {r.template_id} {params}"
+        )
+    return lines
+
+
+def _replay(args: argparse.Namespace) -> int:
+    import zipfile
+
+    from pitbuddy.engine import Engine, EngineStartError
+    from pitbuddy.speech.player import Player, SilentPlayer, SoundDevicePlayer
+    from pitbuddy.telemetry.npz import NpzSource
+
+    path = cast(Path, args.file)
+    if path.suffix.lower() == ".ibt":
+        print("ibt 미지원(T11): .npz 파일을 쓰세요", file=sys.stderr)
+        return 2
+    lang = cast(str, args.lang)
+    voices = cast("list[Path] | None", args.voices) or [Path("voices") / lang]
+    track_dir = cast("Path | None", args.track_dir)
+    dirs = ([track_dir] if track_dir is not None else []) + [_BUILTIN_TRACK_DIR]
+    fast = cast(bool, args.fast)
+    try:
+        source = NpzSource(path)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
+        print(f"{path}: 읽을 수 없음: {e}", file=sys.stderr)
+        return 1
+    player: Player
+    if fast:
+        player = SilentPlayer()
+    else:
+        try:
+            player = SoundDevicePlayer()
+        except (ImportError, OSError) as e:
+            print(
+                f"오디오 장치를 열 수 없음: {e} (--fast로 소리 없이 돌릴 수 있음)", file=sys.stderr
+            )
+            return 1
+    engine = Engine(
+        source,
+        lang=lang,
+        pack_dirs=voices,
+        track_dirs=dirs,
+        player=player,
+        max_per_lap=cast(int, args.max_per_lap),
+        pace=not fast,
+    )
+    if not fast:
+        print("실시간 재생 중 (Ctrl+C로 중단)")
+    try:
+        engine.run()
+    except EngineStartError as e:
+        print(f"시작할 수 없음: {e}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("중단됨")
+    print("\n".join(_record_lines(engine.records)))
+    if engine.coach is None:
+        print("유효 랩 없음 — 코칭하지 않음")
+    return 0
+
+
 def _tolerate_unencodable_output() -> None:
     """한국어를 못 쓰는 인코딩(예: Windows cp1252 리다이렉트)에서도 stdout 출력이 죽지 않게 한다.
 
@@ -217,4 +308,6 @@ def main(argv: list[str] | None = None) -> int:
         return _voices(args)
     if args.command == "analyze":
         return _analyze(args)
+    if args.command == "replay":
+        return _replay(args)
     return 0

@@ -134,6 +134,19 @@ class VoicePack:
         self._cache[key] = clip
         return clip
 
+    def preload(self, pieces: list[Piece]) -> list[str]:
+        """pieces를 모두 미리 읽어 메모리에 둔다(세션 시작 때, 재생 경로에서 파일을 읽지 않게).
+
+        어느 폴더에도 없거나 읽을 수 없는 조각의 key 목록을 돌려준다(빠진 것이 있으면 경고 한 번).
+        """
+        missing = [p.key for p in pieces if self._clip(p.key) is None]
+        if missing:
+            shown = ", ".join(missing[:5]) + (" …" if len(missing) > 5 else "")
+            log.warning(
+                "음성 조각 %d개가 없음(그 조각이 든 대사는 건너뜀): %s", len(missing), shown
+            )
+        return missing
+
     def _clips(self, pieces: list[Piece]) -> list[Audio] | None:
         clips = [self._clip(p.key) for p in pieces]
         missing = [p.key for p, c in zip(pieces, clips, strict=True) if c is None]

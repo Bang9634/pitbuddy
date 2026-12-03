@@ -58,13 +58,14 @@ class _LapSettings:
 def _profile(
     corners: Sequence[SyntheticCorner],
     settings: tuple[_LapSettings, _LapSettings, _LapSettings],
+    track_length_m: float = TRACK_LENGTH_M,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """이전·현재·다음 랩을 이어 계산하고 가운데(현재) 랩을 돌려준다.
 
     코너는 시작한 랩의 설정을 따른다.
     그래서 출발선을 넘는 코너의 뒷부분은 이전 랩 설정으로 계산된다.
     """
-    big_l = TRACK_LENGTH_M
+    big_l = track_length_m
     d = np.arange(0.0, 3 * big_l, _DS)
     speed = np.full_like(d, V_STRAIGHT)
     brake = np.zeros_like(d)
@@ -158,6 +159,7 @@ def _lap_frames(
     corners: Sequence[SyntheticCorner] | None = None,
     prev: dict[str, Any] | None = None,
     next_: dict[str, Any] | None = None,
+    track_length_m: float = TRACK_LENGTH_M,
 ) -> tuple[list[Frame], float, int]:
     """랩 하나의 (프레임, 정확한 랩타임, 다음 틱).
 
@@ -176,7 +178,9 @@ def _lap_frames(
         )
 
     speed, brake, throttle, steering = _profile(
-        CORNERS if corners is None else corners, (neighbor(prev), me, neighbor(next_))
+        CORNERS if corners is None else corners,
+        (neighbor(prev), me, neighbor(next_)),
+        track_length_m,
     )
     dist = np.arange(len(speed)) * _DS
     elapsed = np.concatenate([[0.0], np.cumsum(_DS / speed[:-1])])
@@ -198,7 +202,7 @@ def _lap_frames(
     frames: list[Frame] = []
     for t, stamp in zip(times, stamps, strict=True):
         d_now = float(np.interp(t, elapsed, dist))
-        pct = d_now / TRACK_LENGTH_M
+        pct = d_now / track_length_m
         v = float(np.interp(d_now, dist, speed))
         surface = 0 if off_track and 0.40 <= pct <= 0.42 else 3
         frames.append(
@@ -221,7 +225,9 @@ def _lap_frames(
     return frames, float(lap_time), next_tick
 
 
-def synthetic_session_frames(laps: list[dict[str, Any]]) -> list[Frame]:
+def synthetic_session_frames(
+    laps: list[dict[str, Any]], track_length_m: float = TRACK_LENGTH_M
+) -> list[Frame]:
     """laps의 각 dict는 synthetic_lap 키워드 인자. 랩 번호는 1부터 이어진다.
 
     세션 전체를 하나의 60Hz 시간축(session_time = k·DT)으로 샘플링한다. 랩 경계에서 샘플 위상이
@@ -235,8 +241,31 @@ def synthetic_session_frames(laps: list[dict[str, Any]]) -> list[Frame]:
         prev = laps[number - 2] if number > 1 else None
         next_ = laps[number] if number < len(laps) else None
         lap_frames, lap_time, tick = _lap_frames(
-            number, crossing, tick, prev=prev, next_=next_, **kwargs
+            number, crossing, tick, prev=prev, next_=next_, track_length_m=track_length_m, **kwargs
         )
         frames += lap_frames
         crossing += lap_time
     return frames
+
+
+LONG_TRACK_M = 29_000.0
+LONG_CORNERS = 70
+
+
+def long_track_session(laps: int = 4) -> tuple[SessionInfo, list[Frame]]:
+    """성능 측정용 긴 트랙: 29km, 코너 70개(랩 약 8분). 3랩부터 몇 코너를 일찍 밟는다."""
+    corners = [
+        SyntheticCorner(i / LONG_CORNERS + 0.002, i / LONG_CORNERS + 0.008, 90 + 10 * (i % 7))
+        for i in range(LONG_CORNERS)
+    ]
+    plan: list[dict[str, Any]] = [{"corners": corners} for _ in range(laps)]
+    for k in range(2, laps):
+        plan[k] = {"corners": corners, "brake_shift_m": {3: -12, 20: -8, 41: -15}}
+    session = SessionInfo(
+        track_id=999998,
+        track_name="Synthetic Long",
+        track_config="",
+        track_length_m=LONG_TRACK_M,
+        car_name="Test Car",
+    )
+    return session, synthetic_session_frames(plan, LONG_TRACK_M)
