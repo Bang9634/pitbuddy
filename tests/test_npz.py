@@ -1,0 +1,65 @@
+from pathlib import Path
+
+import pytest
+
+from pitbuddy.telemetry.npz import NpzSource, write_npz
+from tests.synthetic import synthetic_lap, synthetic_session, synthetic_session_frames
+
+
+def test_npz_roundtrip(tmp_path: Path) -> None:
+    frames = synthetic_session_frames([{}, {}])
+    write_npz(tmp_path / "s.npz", synthetic_session(), frames)
+    src = NpzSource(tmp_path / "s.npz")
+    assert src.session == synthetic_session()
+    assert list(src.frames()) == frames
+    assert src.realtime is False
+
+
+def test_npz_roundtrip_keeps_optional_none(tmp_path: Path) -> None:
+    frames = synthetic_session_frames([{}])
+    assert frames[0].car_left_right is None
+    write_npz(tmp_path / "s.npz", synthetic_session(), frames)
+    assert all(f.car_left_right is None for f in NpzSource(tmp_path / "s.npz").frames())
+
+
+def test_npz_rejects_mixed_optional(tmp_path: Path) -> None:
+    frames = synthetic_session_frames([{}])
+    from dataclasses import replace
+
+    frames[0] = replace(frames[0], incidents=None)
+    with pytest.raises(ValueError, match="incidents"):
+        write_npz(tmp_path / "s.npz", synthetic_session(), frames)
+
+
+def test_synthetic_lap_shape() -> None:
+    lap = synthetic_lap(1, 0.0)
+    assert all(f.lap == 1 for f in lap)
+    assert lap[0].lap_dist_pct < 0.01 and lap[-1].lap_dist_pct > 0.99
+    times = [f.session_time for f in lap]
+    assert all(b - a == pytest.approx(1 / 60) for a, b in zip(times, times[1:], strict=False))
+    assert max(f.speed for f in lap) == pytest.approx(250 / 3.6, rel=0.01)
+
+
+def test_synthetic_brake_shift_costs_time() -> None:
+    base = synthetic_lap(1, 0.0)
+    early = synthetic_lap(1, 0.0, brake_shift_m={1: -12})
+    assert early[-1].session_time - base[-1].session_time > 0.05
+
+
+def test_synthetic_min_speed_delta() -> None:
+    base = synthetic_lap(1, 0.0)
+    slow = synthetic_lap(1, 0.0, min_speed_delta_kmh={3: -5})
+
+    def min_kmh(frames: list, lo: float, hi: float) -> float:  # type: ignore[type-arg]
+        return min(f.speed for f in frames if lo <= f.lap_dist_pct <= hi) * 3.6
+
+    assert min_kmh(slow, 0.80, 0.88) == pytest.approx(min_kmh(base, 0.80, 0.88) - 5, abs=0.5)
+
+
+def test_synthetic_session_laps_continue() -> None:
+    frames = synthetic_session_frames([{}, {"off_track": True}, {"pit": True}])
+    assert [f.lap for f in frames][0] == 1 and frames[-1].lap == 3
+    assert any(f.track_surface == 0 for f in frames if f.lap == 2)
+    assert any(f.on_pit_road for f in frames if f.lap == 3)
+    times = [f.session_time for f in frames]
+    assert times == sorted(times)

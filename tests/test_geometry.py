@@ -1,0 +1,19 @@
+import pytest
+
+from pitbuddy.geometry import pct_distance, pct_in_span
+
+
+def test_pct_in_span_plain() -> None:
+    assert pct_in_span(0.25, 0.20, 0.30)
+    assert not pct_in_span(0.31, 0.20, 0.30)
+
+
+def test_pct_in_span_wraps() -> None:
+    assert pct_in_span(0.98, 0.95, 0.04)
+    assert pct_in_span(0.02, 0.95, 0.04)
+    assert not pct_in_span(0.5, 0.95, 0.04)
+
+
+def test_pct_distance_wraps() -> None:
+    assert pct_distance(0.97, 0.03) == pytest.approx(0.06)
+    assert pct_distance(0.10, 0.30) == pytest.approx(0.20)
