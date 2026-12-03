@@ -1,7 +1,9 @@
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from pitbuddy.telemetry.frame import Frame
 from pitbuddy.telemetry.npz import NpzSource, write_npz
 from tests.synthetic import synthetic_lap, synthetic_session, synthetic_session_frames
 
@@ -195,3 +197,30 @@ def test_npz_ignores_mask_on_required(tmp_path: Path) -> None:
 
     path = _rewrite(tmp_path, {"__mask__session_time": np.zeros(1, dtype=bool)})
     assert all(f.session_time is not None for f in NpzSource(path).frames())
+
+
+def test_synthetic_session_ticks_unique_and_roundtrip(tmp_path: Path) -> None:
+    # 랩마다 랩타임이 달라도 세션 시간축의 각 틱은 한 번만 나온다(NpzSource는 중복 시각을 거부).
+    shifts = [0.0, -12.0, -7.3, 4.1, -0.01, -3.333, 9.9, -12.0, 0.0, -5.5, 2.2, -1.0]
+    frames = synthetic_session_frames([{"brake_shift_m": {1: s, 3: -s / 2}} for s in shifts])
+    times = [f.session_time for f in frames]
+    assert all(b > a for a, b in zip(times, times[1:], strict=False))
+    write_npz(tmp_path / "s.npz", synthetic_session(), frames)
+    assert list(NpzSource(tmp_path / "s.npz").frames()) == frames
+
+
+def test_synthetic_lap_boundary_just_after_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 랩 경계(출발선 통과 시각)가 직전 랩의 마지막 틱 바로 뒤(1e-12초)여도 그 틱을 다시 내지 않는다.
+    import tests.synthetic as synthetic
+
+    real = synthetic._lap_frames  # pyright: ignore[reportPrivateUsage]
+
+    def boundary_after_last_tick(
+        lap: int, t0: float, first_tick: int | None, **kw: Any
+    ) -> tuple[list[Frame], float, int]:
+        frames, _, next_tick = real(lap, t0, first_tick, **kw)
+        return frames, (next_tick - 1) * synthetic.DT + 1e-12 - t0, next_tick
+
+    monkeypatch.setattr(synthetic, "_lap_frames", boundary_after_last_tick)
+    times = [f.session_time for f in synthetic.synthetic_session_frames([{}, {}, {}])]
+    assert all(b > a for a, b in zip(times, times[1:], strict=False))
