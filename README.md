@@ -95,7 +95,7 @@ pitbuddy는 무료입니다. 템플릿 음성은 API를 쓰지 않으며, LLM은
 
 ## 기여하기
 
-아이디어, 버그 제보, 다른 도구를 써 본 경험담은 [이슈](https://github.com/Bang9634/pitbuddy/issues)로 언제든 환영합니다.
+아이디어, 버그 제보, 다른 도구를 써 본 경험담은 [이슈](https://github.com/pitbuddy/pitbuddy/issues)로 언제든 환영합니다.
 
 외부 Pull Request는 기여자 라이선스 동의(CLA) 절차를 준비한 뒤부터 받을 예정입니다. 앞으로 트랙별 코너 데이터와 한국어 용어 사전은 누구나 기여하기 쉬운 데이터 파일로 관리할 계획입니다.
 
