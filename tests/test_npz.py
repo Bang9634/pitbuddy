@@ -140,6 +140,7 @@ def test_npz_rejects_decreasing_unsigned_time(tmp_path: Path) -> None:
     with (tmp_path / "s.npz").open("wb") as fh:
         np.savez_compressed(
             fh,
+            allow_pickle=False,
             __meta__=np.asarray(json.dumps(meta)),
             session_time=np.asarray([2, 1], dtype=np.uint64),
             lap=np.ones(2, dtype=np.int64),
