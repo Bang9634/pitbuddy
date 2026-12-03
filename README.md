@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🏁 pitbuddy
+<h1><img src="docs/assets/logo.png" alt="pitbuddy" width="384"></h1>
 
 **iRacing을 위한 오픈소스 AI 레이스 엔지니어**
 
