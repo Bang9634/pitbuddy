@@ -577,7 +577,7 @@ class Utterance:
 
 class Scheduler:
     def __init__(self, zones: list[SpeakZone], corners: list[CornerSpan], templates: Templates,
-                 pack: VoicePack, track_length_m: float) -> None
+                 pack: VoicePack, track_length_m: float, max_coaching_per_lap: int = 2) -> None
     def submit(self, msgs: list[Message]) -> None
     def tick(self, frame: Frame, busy: bool) -> Utterance | None   # 지금 말할 것 하나 또는 None
     @property
@@ -586,16 +586,17 @@ class Scheduler:
 
 위치는 진행도 = 랩 번호 + `lap_dist_pct`로 이어 본다(2랩 0.95 = 2.95, 2랩 pct 1.0 = 2랩 끝 = 3.0). 원형 위치를 볼 때만 pct를 0..1로 접는다. 코너 메시지(`corner_start_pct` + `target_lap`)의 대상은 **`target_lap`에서 그 코너에 들어가는 순간**(진행도 `target_lap + corner_start_pct`)이다. 시작이 0.0 근처인 코너는 접근 직선이 직전 랩 끝에 있다.
 
-**말할 구간** = zone에서 코너 구간을 뺀 나머지 중 길이가 있는 조각. 코너 안에 든 zone(트랙 파일 zone이 코너와 겹친 부분)은 말할 구간이 아니다. 구간은 매 랩 다시 나오므로 진입 앞의 구간은 앞으로 나올 **발생**을 센다(지금 있는 구간도 진입 전에 다시 나오면 센다).
+**말할 구간** = zone에서 코너 구간을 뺀 나머지 중 길이가 있는 조각. 코너 안에 든 zone(트랙 파일 zone이 코너와 겹친 부분)은 말할 구간이 아니다. 구간은 매 랩 다시 나오므로 진입 앞의 구간은 앞으로 나올 **발생**을 센다(지금 있는 구간도 진입 전에 다시 나오면 센다). 같은 구간이 여러 번 들어 있으면 하나로 센다.
 
 규칙:
 1. `busy`(재생 중)면 None. 현재 위치가 말할 구간 안이 아니면 None.
-2. 허용 시간 = 0.8 × (지금 구간의 끝까지 거리 m) / max(speed, 10 m/s) − 0.3초 (가속과 출력 지연 여유). 구간의 끝은 zone 끝 또는 다음 코너 시작이고, 코너 메시지는 대상 진입까지로도 제한한다. 한 바퀴 전체 zone(`SpeakZone(0.0, 1.0)`)은 한 바퀴만큼 남는다.
+2. 허용 시간 = 0.8 × (지금 구간의 끝까지 거리 m) / max(speed, 10 m/s) − 0.3초 (가속과 출력 지연 여유). 구간의 끝은 zone 끝 또는 다음 코너 시작이고, 코너 메시지는 대상 진입까지로도 제한한다. 코너 없이 한 바퀴 전체가 구간이면(`SpeakZone(0.0, 1.0)`) 어느 위치에서나 한 바퀴만큼 남는다. 구간 안인지는 0..1로 접은 pct로 반개구간 `[start, end)` 판정한다(진행도에서 빼고 나머지를 구하면 부동소수점 오차로 0이 1 가까이 될 수 있다).
 3. 버림: `session_time > expires_at`, 대상 진입이 지남(남은 진행도 `target_lap + corner_start_pct − 진행도` ≤ 0), 조립 불가. `target_lap`만 있는 메시지는 `frame.lap > target_lap`이면 버린다.
 4. 준비가 늦음: 대상 진입이 1랩 미만 앞인데 지금 말할 구간 밖이고 진입 전까지 시작하는 구간도 없으면, 다음 랩의 같은 코너 진입(`target_lap + 1`)으로 **한 번** 옮긴다(Coach가 랩 끝에 확정한 0.0 근처 코너 조언도 다음 접근에서 말할 수 있게). 옮긴 뒤 또 늦으면 버린다(debug 로그). `Message`는 바꾸지 않고 스케줄러가 메시지별로 기록한다.
 5. 후보: 우선순위 → 생성 시각 → 넣은 순. 코너 메시지는 대상 진입이 1랩 미만 앞이고 **지금 구간이 그 진입 앞의 마지막 구간이거나 그 직전 구간**일 때만(지금 위치와 진입 사이에서 시작하는 구간 발생이 1개 이하). `corner_start_pct`가 없으면 어느 구간에서나(`target_lap`만 있으면 그 랩에서만).
 6. full 길이 ≤ 허용 시간이면 full, 아니면 short 길이 ≤ 허용 시간이면 short. 둘 다 안 되면 그 메시지는 대기열에 두고 다음 후보를 본다. 단, 말할 자격이 있는 URGENT가 기다리는 동안에는 그보다 낮은 우선순위는 말하지 않는다.
-7. full·short 모두 조립 불가(렌더 실패 또는 `duration` None) 메시지는 경고 로그를 남기고 대기열에서 제거. 한쪽만 되면 그쪽만 쓴다.
+7. COACHING 우선순위는 **재생하는 랩**(tick 시점의 `frame.lap`)마다 `max_coaching_per_lap`개까지만 말한다(엔진이 Coach와 같은 설정값을 넘긴다). 다음 랩으로 옮긴 조언과 새 조언이 겹쳐도 한 랩에 상한을 넘지 않는다. 상한에 닿은 코칭은 기다리고, 지남·만료 규칙대로 버려질 수 있다. 다른 우선순위는 세지 않는다.
+8. full·short 모두 조립 불가(렌더 실패 또는 `duration` None) 메시지는 경고 로그를 남기고 대기열에서 제거. 한쪽만 되면 그쪽만 쓴다.
 
 - [ ] **Step 1: 실패하는 테스트** (FakeTTS로 만든 팩, zone `[(0.92, 0.15), (0.35, 0.45)]`, 코너 `[(0.20, 0.33), (0.50, 0.90)]`, 트랙 5000m)
 
@@ -617,6 +618,10 @@ def test_wrapping_zone_counted_again_before_target(): # zone (0.90,0.15)·(0.45,
 def test_pct_one_is_end_of_lap():              # lap 2·pct 1.0: 2랩 0.20 진입은 지남, 3랩 0.20 진입은 말함
 def test_zone_inside_corner_is_not_an_approach_window(): # 코너 안 zone은 세지 않음
 def test_full_lap_zone_has_a_lap_of_room():    # SpeakZone(0.0, 1.0), pct 0.0 → full
+def test_full_lap_zone_room_near_line():       # SpeakZone(0.0, 1.0), pct 0.995 → full
+def test_window_start_membership_is_exact():   # lap 2·pct 0.01, 구간 0.01~0.09, 코너 0.10 → 말함(옮기지 않음)
+def test_duplicate_zones_counted_once():       # 같은 zone 두 번 → 한 번만 셈
+def test_coaching_cap_counts_played_lap():     # 옮긴 조언 + 새 조언 2개 → 그 랩에 2개만, 긴급은 상한 밖
 def test_margin_blocks_tight_fit():            # 남은 거리 50m·30m/s(1.03초) < short 1.65초 → None, 대기열 유지
 def test_short_variant_when_full_too_long():   # 남은 거리 100m·30m/s(2.37초): full 4.4초 > 2.37 ≥ short → pieces == short 렌더
 def test_corner_inside_zone_limits_time():     # zone을 파고드는 코너 0.40까지 200m(2.9초) → short

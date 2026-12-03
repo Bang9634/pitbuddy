@@ -24,6 +24,8 @@ zone이나 zone의 코너 부분은 말할 구간이 아니다. 구간은 매 �
 - 후보는 우선순위 → 생성 시각 → 넣은 순. full이 들어가면 full, 아니면 short. 둘 다 안 되면
   그 메시지는 남겨 두고 다음 후보를 본다. 단, 말할 자격이 있는 URGENT가 기다리는 동안에는
   그보다 낮은 우선순위는 말하지 않는다.
+- COACHING은 재생하는 랩(tick 시점의 frame.lap)마다 max_coaching_per_lap개까지만 말한다.
+  상한에 닿으면 기다리고(지남·만료 규칙대로 나중에 버려질 수 있음), 다른 우선순위는 세지 않는다.
 """
 
 import logging
@@ -106,7 +108,11 @@ def _windows(zones: list[SpeakZone], corners: list[CornerSpan]) -> list[_Window]
                         cut.append((hi, b))
                 segments = cut
         out += [_Window(a % 1.0, b - a) for a, b in segments if b - a > _EPS]
-    return out
+    # 같은 zone이 두 번 들어 있어도 구간 발생은 한 번만 센다.
+    unique: dict[tuple[float, float], _Window] = {}
+    for w in out:
+        unique.setdefault((round(w.start, 9), round(w.length, 9)), w)
+    return list(unique.values())
 
 
 class Scheduler:
@@ -117,6 +123,7 @@ class Scheduler:
         templates: Templates,
         pack: VoicePack,
         track_length_m: float,
+        max_coaching_per_lap: int = 2,
     ) -> None:
         self.zones = list(zones)
         self.corners = list(corners)
@@ -124,8 +131,11 @@ class Scheduler:
         self.pack = pack
         self.track_length_m = track_length_m
         self._windows = _windows(self.zones, self.corners)
+        self.max_coaching_per_lap = max_coaching_per_lap
         self._queue: list[_Entry] = []
         self._seq = 0
+        self._coaching_lap: int | None = None  # 코칭을 센 재생 랩
+        self._coaching_count = 0
 
     @property
     def queued(self) -> list[Message]:
@@ -141,19 +151,25 @@ class Scheduler:
     def tick(self, frame: Frame, busy: bool) -> Utterance | None:
         """지금 말할 것 하나 또는 None."""
         progress = frame.lap + frame.lap_dist_pct
-        self._queue = [e for e in self._queue if self._keep(e, frame, progress)]
+        pct = frame.lap_dist_pct % 1.0  # 원형 위치. pct 1.0은 다음 랩 0.0과 같은 자리
+        self._queue = [e for e in self._queue if self._keep(e, frame, progress, pct)]
         if busy:
             return None
-        room = self._room(progress)
+        room = self._room(pct)
         if room is None:
             return None
+        if self._coaching_lap != frame.lap:
+            self._coaching_lap, self._coaching_count = frame.lap, 0
+        coaching_full = self._coaching_count >= self.max_coaching_per_lap
         urgent_waiting = False
         for entry in list(self._queue):
             msg = entry.message
             if urgent_waiting and msg.priority > Priority.URGENT:
                 break  # 정렬되어 있으므로 뒤는 모두 더 낮은 우선순위
+            if coaching_full and msg.priority == Priority.COACHING:
+                continue
             to_entry = self._laps_to_entry(entry, progress)
-            if not self._eligible(entry, frame, progress, to_entry):
+            if not self._eligible(entry, frame, pct, to_entry):
                 continue
             options = self._options(entry)
             if options is None:
@@ -168,6 +184,8 @@ class Scheduler:
                 option = options.get(variant)
                 if option is not None and option[1] <= allowed:
                     self._queue.remove(entry)
+                    if msg.priority == Priority.COACHING:
+                        self._coaching_count += 1
                     return Utterance(msg, option[0], variant, option[1])
             if msg.priority == Priority.URGENT:
                 urgent_waiting = True
@@ -175,19 +193,24 @@ class Scheduler:
 
     # 위치 계산
 
-    def _room(self, progress: float) -> float | None:
-        """지금 있는 말할 구간의 끝까지 남은 거리(랩). 구간 밖이면 None."""
+    def _room(self, pct: float) -> float | None:
+        """지금 있는 말할 구간의 끝까지 남은 거리(랩). 구간 밖이면 None.
+
+        pct는 0..1로 접은 위치. 반개구간 [start, start + length)로 판정한다.
+        """
         best: float | None = None
         for w in self._windows:
-            offset = (progress - w.start) % 1.0
+            if w.length >= 1.0 - _EPS:
+                return 1.0  # 코너 없이 한 바퀴 전체가 구간이면 어디서나 한 바퀴가 남는다
+            offset = pct - w.start if pct >= w.start else pct - w.start + 1.0
             if offset < w.length:
                 left = w.length - offset
                 best = left if best is None else max(best, left)
         return best
 
-    def _windows_starting_within(self, progress: float, ahead: float) -> int:
-        """진행도 progress 뒤 ahead(랩, < 1) 안에서 시작하는 구간 발생 수."""
-        return sum(1 for w in self._windows if _EPS < (w.start - progress) % 1.0 < ahead)
+    def _windows_starting_within(self, pct: float, ahead: float) -> int:
+        """위치 pct 뒤 ahead(랩, < 1) 안에서 시작하는 구간 발생 수."""
+        return sum(1 for w in self._windows if _EPS < (w.start - pct) % 1.0 < ahead)
 
     @staticmethod
     def _laps_to_entry(entry: _Entry, progress: float) -> float | None:
@@ -201,7 +224,7 @@ class Scheduler:
 
     # 버림과 자격
 
-    def _keep(self, entry: _Entry, frame: Frame, progress: float) -> bool:
+    def _keep(self, entry: _Entry, frame: Frame, progress: float, pct: float) -> bool:
         msg = entry.message
         if frame.session_time > msg.expires_at:
             log.debug("만료되어 버림: %s", msg.template_id)
@@ -215,7 +238,7 @@ class Scheduler:
         if to_entry <= 0:
             log.debug("대상 코너 진입이 지나 버림: %s", msg.template_id)
             return False
-        if entry.target_lap is not None and to_entry < 1 and self._too_close(progress, to_entry):
+        if entry.target_lap is not None and to_entry < 1 and self._too_close(pct, to_entry):
             if entry.retargeted:
                 log.debug("대상 코너 진입 앞에 말할 구간이 없어 버림: %s", msg.template_id)
                 return False
@@ -224,21 +247,17 @@ class Scheduler:
             log.debug("말할 구간이 없어 다음 랩 진입으로 옮김: %s", msg.template_id)
         return True
 
-    def _too_close(self, progress: float, to_entry: float) -> bool:
+    def _too_close(self, pct: float, to_entry: float) -> bool:
         """지금 말할 구간 밖이고, 진입 전까지 시작하는 구간도 없다."""
-        return (
-            self._room(progress) is None and self._windows_starting_within(progress, to_entry) == 0
-        )
+        return self._room(pct) is None and self._windows_starting_within(pct, to_entry) == 0
 
-    def _eligible(
-        self, entry: _Entry, frame: Frame, progress: float, to_entry: float | None
-    ) -> bool:
+    def _eligible(self, entry: _Entry, frame: Frame, pct: float, to_entry: float | None) -> bool:
         if to_entry is None:
             return entry.target_lap is None or frame.lap == entry.target_lap
         if not 0 < to_entry < 1:
             return False
         # 지금 위치와 진입 사이에서 시작하는 구간 발생이 1개 이하 = 마지막 또는 그 직전 구간
-        return self._windows_starting_within(progress, to_entry) <= 1
+        return self._windows_starting_within(pct, to_entry) <= 1
 
     def _options(self, entry: _Entry) -> dict[Variant, _Option | None] | None:
         """full·short 렌더와 길이. 둘 다 조립할 수 없으면 None(경고 로그)."""

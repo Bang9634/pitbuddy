@@ -404,3 +404,60 @@ def test_full_lap_zone_has_a_lap_of_room(templates: Templates, pack: VoicePack) 
     u = s.tick(frame(2, 0.0), busy=False)
     assert u is not None
     assert u.variant == "full"
+
+
+def test_coaching_cap_counts_played_lap(templates: Templates, pack: VoicePack) -> None:
+    s = make(templates, pack)
+    moved = coach()  # 2랩 0.46에서 늦어 3랩 0.50 진입으로 옮겨진다
+    s.submit([moved])
+    assert s.tick(frame(2, 0.46), busy=False) is None
+    tip_b = coach(None, None, "coach.time_loss", created_at=1.0)
+    tip_c = coach(None, None, "coach.time_loss", created_at=2.0)
+    s.submit([tip_b, tip_c])  # 3랩에 말할 수 있는 코칭이 셋
+    played = [s.tick(frame(3, 0.36), busy=False) for _ in range(3)]
+    assert [u.message for u in played if u is not None] == [moved, tip_b]
+    assert played[2] is None
+    assert s.queued == [tip_c]
+    # 상한은 코칭에만: 긴급은 같은 랩에도 말한다
+    urgent = coach(None, None, "coach.time_loss", Priority.URGENT, created_at=3.0)
+    s.submit([urgent])
+    u = s.tick(frame(3, 0.37), busy=False)
+    assert u is not None
+    assert u.message == urgent
+    # 다음 랩에는 다시 말한다
+    u = s.tick(frame(4, 0.36), busy=False)
+    assert u is not None
+    assert u.message == tip_c
+
+
+def test_coaching_cap_setting(templates: Templates, pack: VoicePack) -> None:
+    s = Scheduler(ZONES, CORNERS, templates, pack, TRACK_M, max_coaching_per_lap=1)
+    s.submit([coach(None, None, created_at=1.0), coach(None, None, created_at=2.0)])
+    assert s.tick(frame(2, 0.36), busy=False) is not None
+    assert s.tick(frame(2, 0.36), busy=False) is None
+    assert s.tick(frame(3, 0.36), busy=False) is not None
+
+
+def test_full_lap_zone_room_near_line(templates: Templates, pack: VoicePack) -> None:
+    s = make(templates, pack, [SpeakZone(0.0, 1.0)], [])
+    s.submit([coach(None, None)])
+    u = s.tick(frame(2, 0.995), busy=False)
+    assert u is not None
+    assert u.variant == "full"
+
+
+def test_window_start_membership_is_exact(templates: Templates, pack: VoicePack) -> None:
+    # 진행도 2.01 − 0.01을 1로 나눈 나머지는 부동소수점 오차로 0.9999…가 된다.
+    s = make(templates, pack, [SpeakZone(0.01, 0.09)], [CornerSpan(1, 0.10, 0.50)])
+    m = coach(corner_start=0.10, target_lap=2)
+    s.submit([m])
+    u = s.tick(frame(2, 0.01), busy=False)
+    assert u is not None
+    assert u.message == m
+
+
+def test_duplicate_zones_counted_once(templates: Templates, pack: VoicePack) -> None:
+    zones = [SpeakZone(0.92, 0.15), SpeakZone(0.35, 0.45), SpeakZone(0.35, 0.45)]
+    s = make(templates, pack, zones)
+    s.submit([coach()])
+    assert s.tick(frame(2, 0.05), busy=False) is not None  # 0.50 진입 앞 두 번째 구간
