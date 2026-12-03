@@ -1,0 +1,47 @@
+# AGENTS.md
+
+pitbuddy는 iRacing 텔레메트리를 분석해 코너별 코칭과 레이스 전략을 음성으로 전하는 AI 레이스 엔지니어다.
+무엇을 왜 만드는지는 [`docs/design.md`](docs/design.md), 현재 단계의 작업 목록은 [`docs/plans/`](docs/plans/)에 있다.
+
+## 명령
+
+```sh
+uv sync                      # 의존성 설치 (Python 3.12, uv 필요)
+uv run pitbuddy --version    # 실행
+uv run pytest                # 테스트
+uv run ruff check .          # 린트
+uv run ruff format .         # 포맷 (CI는 --check)
+uv run pyright               # 타입 검사 (src/는 strict)
+```
+
+PR 전에 위 검사 4개(`ruff check`, `ruff format --check`, `pyright`, `pytest`)가 모두 통과해야 한다. CI는 Ubuntu와 Windows에서 같은 검사를 돌린다.
+
+## 구조
+
+```
+src/pitbuddy/
+  cli.py        명령줄 진입점
+  telemetry/    입력 계층: 실시간 SDK, .ibt, .npz를 같은 인터페이스로 제공
+  analysis/     랩·코너 분할, 레퍼런스 비교, 코칭 메시지 선택 (순수 계산)
+  speech/       숫자 읽기, 대사 템플릿, 음성 팩, 발화 스케줄러, 재생
+tests/          pytest. 합성 데이터는 tests/synthetic.py
+fixtures/       개인정보를 지운 실제 주행 데이터(.npz)
+```
+
+## 규칙
+
+- **계산은 코드, 말은 LLM.** 수치와 판단은 코드로 결정론적으로 계산한다. LLM은 문장만 만든다.
+- `telemetry/`는 pitbuddy의 다른 모듈을 import하지 않는다.
+- `analysis/`는 오디오, 파일, 시간 대기를 모른다.
+- 동작을 바꾸면 테스트도 함께 바꾼다. 테스트 기댓값은 구체적인 숫자로 쓴다.
+- 새 의존성은 GPL-3.0과 호환되는 라이선스만 쓴다(가능하면 MIT/BSD/Apache). PR 본문에 라이선스를 적는다.
+- 커밋 금지: 원본 `.ibt`, API 키, `.env`. 실제 데이터는 개인정보를 지운 `.npz`만 `fixtures/`에 넣는다.
+- 설계를 바꾸는 변경은 `docs/design.md`를 같은 PR에서 고친다.
+
+## 작업 방식
+
+- 작업 1개 = 이슈 1개 = worktree 1개 = PR 1개.
+- worktree는 `.claude/worktrees/<주제>`에 `origin/main` 기준으로 만들고 `git branch --unset-upstream`을 실행한다.
+- 브랜치: `feat/…`, `fix/…`, `docs/…`, `chore/…`. 커밋 메시지: `feat: 한국어 요약` 형식.
+- 검사 통과 → 다른 에이전트의 교차 리뷰(Claude ↔ Codex) → PR. **머지는 사람이 한다.**
+- PR 본문에는 변경 요약만 쓴다. AI 생성 표기나 머지 경위는 쓰지 않는다.
