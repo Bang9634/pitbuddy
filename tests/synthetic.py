@@ -21,6 +21,7 @@ DT = 1 / 60
 _DS = 0.25  # 계산 격자 간격(m)
 _APEX_FRACTION = 0.4
 _APEX_HOLD_M = 5.0
+_PARTIAL_EXIT_EXTRA_M = 100.0  # 부분 스로틀 탈출이 코너 끝 뒤로 이어지는 거리
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,7 @@ def synthetic_session() -> SessionInfo:
 class _LapSettings:
     brake_shift_m: dict[int, float]
     min_speed_delta_kmh: dict[int, float]
+    exit_throttle: dict[int, float]
 
 
 def _profile(
@@ -73,6 +75,7 @@ def _profile(
     for lap_k in range(3):
         brake_shift_m = settings[lap_k].brake_shift_m
         min_speed_delta_kmh = settings[lap_k].min_speed_delta_kmh
+        exit_throttle = settings[lap_k].exit_throttle
         for number, c in enumerate(corners, start=1):
             start = c.start_pct * big_l + lap_k * big_l
             span = ((c.end_pct - c.start_pct) % 1.0) * big_l
@@ -96,6 +99,9 @@ def _profile(
             brake = np.where(braking, 1.0, np.where(active, 0.0, brake))
             on_gas = np.where(active, 1.0, throttle)
             throttle = np.where(braking, 0.0, np.where(holding, 0.2, on_gas))
+            if number in exit_throttle:
+                partial = (d >= accel_from) & (d < start + span + _PARTIAL_EXIT_EXTRA_M)
+                throttle = np.where(partial, exit_throttle[number], throttle)
             in_corner = (d >= start) & (d <= start + span)
             steering = np.where(in_corner, 0.3, steering)
 
@@ -109,6 +115,7 @@ def synthetic_lap(
     *,
     brake_shift_m: dict[int, float] | None = None,
     min_speed_delta_kmh: dict[int, float] | None = None,
+    exit_throttle: dict[int, float] | None = None,
     off_track: bool = False,
     pit: bool = False,
     corners: Sequence[SyntheticCorner] | None = None,
@@ -118,14 +125,20 @@ def synthetic_lap(
     """랩 하나를 60Hz 프레임으로.
 
     brake_shift_m[c] = -12 이면 코너 c(1부터)의 브레이크를 12m 일찍 밟는다.
-    prev/next_는 이웃 랩의 brake_shift_m·min_speed_delta_kmh(없으면 이 랩과 같음).
+    exit_throttle[c] = 0.9 이면 코너 c의 정점 뒤 가속을 스로틀 0.9로 하고, 코너 끝 뒤 100m까지
+    그 스로틀을 유지한다(속도 곡선은 같음).
+    prev/next_는 이웃 랩의 설정(없으면 이 랩과 같음).
     """
-    me = _LapSettings(brake_shift_m or {}, min_speed_delta_kmh or {})
+    me = _LapSettings(brake_shift_m or {}, min_speed_delta_kmh or {}, exit_throttle or {})
 
     def neighbor(kw: dict[str, Any] | None) -> _LapSettings:
         if kw is None:
             return me
-        return _LapSettings(kw.get("brake_shift_m") or {}, kw.get("min_speed_delta_kmh") or {})
+        return _LapSettings(
+            kw.get("brake_shift_m") or {},
+            kw.get("min_speed_delta_kmh") or {},
+            kw.get("exit_throttle") or {},
+        )
 
     speed, brake, throttle, steering = _profile(
         CORNERS if corners is None else corners, (neighbor(prev), me, neighbor(next_))
