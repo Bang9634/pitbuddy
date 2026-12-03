@@ -7,9 +7,12 @@
 """
 
 import math
-from collections import Counter
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
 
 from pitbuddy.analysis.laps import Lap, window_is_clean
 from pitbuddy.geometry import CornerSpan, pct_distance
@@ -66,40 +69,157 @@ class PositionTracker:
         return self.turn + pct
 
 
-@dataclass(frozen=True)
 class _Track:
     """위치가 유한한 샘플만 펼친 것. orig[i]는 원래 samples에서의 인덱스."""
 
-    frames: list[Frame]
-    orig: list[int]
-    turns: list[int]  # 몇 번째 바퀴인지(첫 샘플의 바퀴가 0)
-    pos: list[float]  # (바퀴 + pct) × length
+    def __init__(
+        self,
+        frames: Sequence[Frame],
+        orig: np.ndarray[Any, np.dtype[np.int64]],
+        pos: np.ndarray[Any, np.dtype[np.float64]],
+        turns: np.ndarray[Any, np.dtype[np.int64]],
+        pct: np.ndarray[Any, np.dtype[np.float64]],
+        laps: np.ndarray[Any, np.dtype[np.int64]],
+    ) -> None:
+        self.frames = frames
+        self.orig_arr = orig
+        self.pos_arr = pos  # (바퀴 + pct) × length
+        self.turn_arr = turns  # 몇 번째 바퀴인지(첫 샘플의 바퀴가 0)
+        self.pct_arr = pct
+        self.lap_arr = laps
+        self._pos: list[float] | None = None
+        # 앞에서부터의 최댓값: pos >= x인 첫 샘플 = 이 값이 처음 x에 닿는 샘플(이분 탐색용)
+        self.reach_arr = np.maximum.accumulate(pos) if len(pos) else pos
+
+    @property
+    def pos(self) -> list[float]:
+        """pos_arr의 파이썬 float 목록(측정 루프용, 처음 쓸 때 한 번 만든다)."""
+        if self._pos is None:
+            pos: list[float] = self.pos_arr.tolist()
+            self._pos = pos
+            return pos
+        return self._pos
+
+    def orig(self, i: int) -> int:
+        return int(self.orig_arr[i])
+
+    def last_turn(self) -> int:
+        return int(self.turn_arr[-1])
 
 
-def _unroll(samples: Sequence[Frame], length: float) -> _Track:
-    """위치(pct)로 펼친다. pct가 0.5 넘게 줄면 다음 바퀴, 0.5 넘게 늘면 이전 바퀴."""
-    track = _Track([], [], [], [])
-    tracker = PositionTracker()
-    for i, f in enumerate(samples):
-        if tracker.update(f.lap_dist_pct) is None:
-            continue
-        track.frames.append(f)
-        track.orig.append(i)
-        track.turns.append(tracker.turn)
-        track.pos.append((tracker.turn + f.lap_dist_pct) * length)
-    return track
+type _Floats = np.ndarray[Any, np.dtype[np.float64]]
+type _Ints = np.ndarray[Any, np.dtype[np.int64]]
+type _Part = tuple[Sequence[Frame], int]  # (프레임 묶음, 앞에서부터 쓸 개수)
+
+# 프레임 묶음(랩 하나의 frames 튜플 등)별 위치·랩 번호 배열. 같은 랩은 lead_in으로, 레퍼런스로
+# 여러 번 다시 쓰이므로 프레임 속성을 한 번만 읽는다. 튜플을 함께 붙잡아 두므로 id가 재사용되지
+# 않는다.
+_COLUMNS: OrderedDict[int, tuple[Sequence[Frame], _Floats, _Ints]] = OrderedDict()
+_COLUMNS_KEPT = 16
+_CACHE_MIN = 256  # 이보다 짧은 묶음은 매번 읽는다(머리 샘플 등)
+
+
+def _read_columns(frames: Sequence[Frame]) -> tuple[_Floats, _Ints]:
+    n = len(frames)
+    pct = np.fromiter((f.lap_dist_pct for f in frames), dtype=np.float64, count=n)
+    lap = np.fromiter((f.lap for f in frames), dtype=np.int64, count=n)
+    return pct, lap
+
+
+def _columns(frames: Sequence[Frame]) -> tuple[_Floats, _Ints]:
+    if not isinstance(frames, tuple) or len(frames) < _CACHE_MIN:
+        return _read_columns(frames)
+    key = id(frames)
+    hit = _COLUMNS.get(key)
+    if hit is not None and hit[0] is frames:
+        _COLUMNS.move_to_end(key)
+        return hit[1], hit[2]
+    pct, lap = _read_columns(frames)
+    _COLUMNS[key] = (frames, pct, lap)
+    while len(_COLUMNS) > _COLUMNS_KEPT:
+        _COLUMNS.popitem(last=False)
+    return pct, lap
+
+
+def _unroll(
+    samples: Sequence[Frame], length: float, parts: Sequence[_Part] | None = None
+) -> _Track:
+    """위치(pct)로 펼친다. pct가 0.5 넘게 줄면 다음 바퀴, 0.5 넘게 늘면 이전 바퀴.
+
+    PositionTracker와 같은 규칙을 배열 연산으로 한다(위치가 유한하지 않은 샘플은 건너뜀).
+    parts는 samples를 이루는 (프레임 묶음, 개수) 목록(선택). 주면 묶음별로 읽어 둔 배열을 이어 쓴다.
+    """
+    n = len(samples)
+    if parts is not None and sum(k for _, k in parts) == n:
+        cols = [_columns(frames) for frames, _ in parts]
+        pct_all = np.concatenate([c[0][:k] for c, (_, k) in zip(cols, parts, strict=True)])
+        lap_all = np.concatenate([c[1][:k] for c, (_, k) in zip(cols, parts, strict=True)])
+    else:
+        pct_all, lap_all = _read_columns(samples)
+    finite = np.isfinite(pct_all)
+    if bool(finite.all()):
+        orig_arr = np.arange(n)
+        frames: Sequence[Frame] = samples
+        pct, laps = pct_all, lap_all
+    else:
+        orig_arr = np.flatnonzero(finite)
+        frames = [samples[i] for i in orig_arr.tolist()]
+        pct, laps = pct_all[orig_arr], lap_all[orig_arr]
+    d = np.diff(pct)
+    step = (d < -0.5).astype(np.int64) - (d > 0.5).astype(np.int64)
+    turns = np.concatenate([np.zeros(min(len(pct), 1), dtype=np.int64), np.cumsum(step)])
+    pos = (turns + pct) * length
+    return _Track(frames, orig_arr, pos, turns, pct, laps)
 
 
 def _entry_turn(track: _Track, entry_lap: int) -> int | None:
     """entry_lap이 몇 번째 바퀴인지. 출발선에서 먼 샘플(pct 0.1~0.9)의 다수결, 없으면 그 랩 전체."""
-    pairs = list(zip(track.frames, track.turns, strict=True))
-    turns = [t for f, t in pairs if f.lap == entry_lap and 0.1 < f.lap_dist_pct < 0.9]
-    if not turns:
-        turns = [t for f, t in pairs if f.lap == entry_lap]
-    if not turns:
+    of_lap = track.lap_arr == entry_lap
+    chosen = of_lap & (track.pct_arr > 0.1) & (track.pct_arr < 0.9)
+    if not bool(chosen.any()):
+        chosen = of_lap
+    if not bool(chosen.any()):
         return None
-    counts = Counter(turns)
-    return min(counts, key=lambda t: (-counts[t], t))
+    values, counts = np.unique(track.turn_arr[chosen], return_counts=True)
+    return int(values[counts == counts.max()].min())
+
+
+class Unrolled:
+    """samples를 한 번 펼쳐 둔 것. 랩 끝 평가에서 코너마다 같은 랩을 다시 펼치지 않게 재사용한다.
+
+    measure_corner·compare_occurrence·line_tracker·corner_end_tracker에 같은 samples와 함께 넘기면
+    펼친 결과를 그대로 쓴다(결과는 넘기지 않았을 때와 같다).
+    """
+
+    def __init__(
+        self,
+        samples: Sequence[Frame],
+        track_length_m: float,
+        parts: Sequence[tuple[Sequence[Frame], int]] | None = None,
+    ) -> None:
+        """parts: samples를 이루는 (프레임 묶음, 앞에서부터 쓴 개수) 목록(선택, 읽기 재사용용)."""
+        self.samples = samples
+        self.track_length_m = track_length_m
+        self._parts = parts
+        self._track = _unroll(samples, track_length_m, parts)
+        self._laps: _Track | None = None
+        self._turns: dict[int, int | None] = {}
+
+    def track(self, length: float) -> _Track:
+        if length == self.track_length_m:
+            return self._track
+        if length == 1.0:
+            if self._laps is None:
+                t = self._track
+                pos = t.turn_arr + t.pct_arr
+                self._laps = _Track(t.frames, t.orig_arr, pos, t.turn_arr, t.pct_arr, t.lap_arr)
+            return self._laps
+        return _unroll(self.samples, length, self._parts)
+
+    def entry_turn(self, entry_lap: int) -> int | None:
+        if entry_lap not in self._turns:
+            self._turns[entry_lap] = _entry_turn(self._track, entry_lap)
+        return self._turns[entry_lap]
 
 
 def _corner_end(turn: int, span: CornerSpan, length: float) -> float:
@@ -108,14 +228,13 @@ def _corner_end(turn: int, span: CornerSpan, length: float) -> float:
     return (end_turn + span.end_pct) * length
 
 
-def _first_at_or_after(pos: list[float], x: float) -> int | None:
+def _first_at_or_after(track: _Track, x: float) -> int | None:
     """x에 처음 닿는 샘플 인덱스. 그 앞에 x보다 앞선 샘플이 있어야(감싸야) 한다."""
-    for i, u in enumerate(pos):
-        if u >= x:
-            if u == x or (i > 0 and pos[i - 1] < x):
-                return i
-            return None
-    return None
+    i = int(np.searchsorted(track.reach_arr, x, side="left"))
+    if i >= len(track.reach_arr):
+        return None
+    # i는 처음 닿은 샘플이므로 i > 0이면 앞 샘플은 x보다 앞선다
+    return i if track.pos[i] == x or i > 0 else None
 
 
 def _interp(x: float, x0: float, x1: float, y0: float, y1: float) -> float:
@@ -124,12 +243,13 @@ def _interp(x: float, x0: float, x1: float, y0: float, y1: float) -> float:
 
 def _value_at(track: _Track, i: int, x: float, value: Callable[[Frame], float]) -> float:
     """샘플 i-1과 i 사이 위치 x의 값(선형 보간). pos[i] == x면 그 샘플 값."""
-    if track.pos[i] == x:
+    pos = track.pos
+    if pos[i] == x:
         return value(track.frames[i])
     return _interp(
         x,
-        track.pos[i - 1],
-        track.pos[i],
+        pos[i - 1],
+        pos[i],
         value(track.frames[i - 1]),
         value(track.frames[i]),
     )
@@ -180,9 +300,10 @@ def _onset(
         else:
             armed = True
             prev = (x, v0)
-    first = i + 1 if track.pos[i] == x else i
+    pos = track.pos
+    first = i + 1 if pos[i] == x else i
     for j in range(first, hi + 1):
-        u = track.pos[j]
+        u = pos[j]
         v = value(track.frames[j])
         if not (x <= u <= x_max and math.isfinite(v)):
             continue
@@ -203,17 +324,24 @@ def measure_corner(
     span: CornerSpan,
     prev_end_pct: float,
     track_length_m: float,
+    *,
+    unrolled: Unrolled | None = None,
 ) -> CornerMetrics | None:
     """entry_lap에 진입한 이 코너를 잰다.
 
     창 [max(시작 - 150m, 직전 코너 끝), 끝]을 samples가 감싸지 못하거나, 창(경계 앞뒤 샘플과 그 사이
     위치가 유한하지 않은 프레임 포함)이 깨끗하지 않으면(window_is_clean) None.
+    unrolled는 같은 samples·track_length_m로 미리 펼쳐 둔 것(있으면 다시 펼치지 않음).
     """
     length = track_length_m
     if not (math.isfinite(length) and length > 0):
         return None
-    track = _unroll(samples, length)
-    turn = _entry_turn(track, entry_lap)
+    if unrolled is not None and unrolled.samples is samples:
+        track = unrolled.track(length)
+        turn = unrolled.entry_turn(entry_lap)
+    else:
+        track = _unroll(samples, length)
+        turn = _entry_turn(track, entry_lap)
     if turn is None:
         return None
     start = (turn + span.start_pct) * length
@@ -222,12 +350,12 @@ def measure_corner(
     w_start = max(start - APPROACH_M, (prev_turn + prev_end_pct) * length)
 
     pos = track.pos
-    i0 = _first_at_or_after(pos, w_start)
-    i1 = _first_at_or_after(pos, end)
+    i0 = _first_at_or_after(track, w_start)
+    i1 = _first_at_or_after(track, end)
     if i0 is None or i1 is None or i1 < i0:
         return None
     lo = i0 - 1 if pos[i0] > w_start else i0
-    if not window_is_clean(samples[track.orig[lo] : track.orig[i1] + 1]):
+    if not window_is_clean(samples[track.orig(lo) : track.orig(i1) + 1]):
         return None
 
     corner_idx = [
@@ -265,16 +393,19 @@ def occurrence_samples(
     base = lap.lead_in + lap.frames
     if not next_head:
         return base
-    combined = base + tuple(next_head)
-    track = _unroll(combined, 1.0)
+    head = tuple(next_head)
+    combined = base + head
+    parts = ((lap.lead_in, len(lap.lead_in)), (lap.frames, len(lap.frames)), (head, len(head)))
+    track = _unroll(combined, 1.0, parts)
     turn = _entry_turn(track, lap.number)
     if turn is None:
         return combined
     end = _corner_end(turn, span, 1.0)
-    for i, u in zip(track.orig, track.pos, strict=True):
-        if u >= end:
-            return combined[: max(i + 1, len(base))]
-    return combined
+    past = track.pos_arr >= end
+    if not bool(past.any()):
+        return combined
+    i = track.orig(int(past.argmax()))
+    return combined[: max(i + 1, len(base))]
 
 
 def _delta(corner: int, lap: CornerMetrics, ref: CornerMetrics) -> CornerDelta:
@@ -299,10 +430,20 @@ def compare_occurrence(
     span: CornerSpan,
     prev_end_pct: float,
     track_length_m: float,
+    *,
+    unrolled: Unrolled | None = None,
+    ref_unrolled: Unrolled | None = None,
 ) -> CornerDelta | None:
-    """코너 발생 하나를 레퍼런스 발생과 비교. 어느 한쪽을 잴 수 없으면 None."""
-    lap_m = measure_corner(samples, entry_lap, span, prev_end_pct, track_length_m)
-    ref_m = measure_corner(ref_samples, ref_entry_lap, span, prev_end_pct, track_length_m)
+    """코너 발생 하나를 레퍼런스 발생과 비교. 어느 한쪽을 잴 수 없으면 None.
+
+    unrolled·ref_unrolled는 samples·ref_samples를 미리 펼쳐 둔 것(선택).
+    """
+    lap_m = measure_corner(
+        samples, entry_lap, span, prev_end_pct, track_length_m, unrolled=unrolled
+    )
+    ref_m = measure_corner(
+        ref_samples, ref_entry_lap, span, prev_end_pct, track_length_m, unrolled=ref_unrolled
+    )
     if lap_m is None or ref_m is None:
         return None
     return _delta(span.number, lap_m, ref_m)
@@ -346,40 +487,81 @@ def crossing_lap_time(lap: Lap, next_head: Sequence[Frame]) -> float | None:
     next_head 머리 사용). 샘플 위상과 관계없이 같은 주행이면 같은 값이 나온다. 시작이나 끝 통과를
     샘플이 감싸지 못하면 None.
     """
-    samples = lap.lead_in[-_CROSSING_CONTEXT:] + lap.frames + tuple(next_head)
-    track = _unroll(samples, 1.0)
+    tail, head = lap.lead_in[-_CROSSING_CONTEXT:], tuple(next_head)
+    samples = tail + lap.frames + head
+    track = _unroll(
+        samples, 1.0, ((tail, len(tail)), (lap.frames, len(lap.frames)), (head, len(head)))
+    )
     turn = _entry_turn(track, lap.number)
     if turn is None:
         return None
-    i0 = _first_at_or_after(track.pos, float(turn))
-    i1 = _first_at_or_after(track.pos, float(turn + 1))
+    i0 = _first_at_or_after(track, float(turn))
+    i1 = _first_at_or_after(track, float(turn + 1))
     if i0 is None or i1 is None:
         return None
     return _value_at(track, i1, float(turn + 1), _time) - _value_at(track, i0, float(turn), _time)
 
 
-def corner_end_tracker(lap: Lap, span: CornerSpan) -> tuple[PositionTracker, float] | None:
+def _lap_track(lap: Lap, unrolled: Unrolled | None) -> tuple[_Track, int | None]:
+    """lap.lead_in + lap.frames를 바퀴 단위로 펼친 것과 진입 바퀴. unrolled가 그것이면 재사용."""
+    if unrolled is not None and _is_lap_samples(unrolled.samples, lap):
+        return unrolled.track(1.0), unrolled.entry_turn(lap.number)
+    track = _unroll(
+        lap.lead_in + lap.frames,
+        1.0,
+        ((lap.lead_in, len(lap.lead_in)), (lap.frames, len(lap.frames))),
+    )
+    return track, _entry_turn(track, lap.number)
+
+
+def _is_lap_samples(samples: Sequence[Frame], lap: Lap) -> bool:
+    n_in, n = len(lap.lead_in), len(lap.frames)
+    if len(samples) != n_in + n or n == 0:
+        return False
+    head_ok = n_in == 0 or samples[0] is lap.lead_in[0]
+    return head_ok and samples[n_in] is lap.frames[0] and samples[-1] is lap.frames[-1]
+
+
+def lap_samples(lap: Lap, track_length_m: float) -> Unrolled:
+    """lap.lead_in + lap.frames를 펼쳐 둔 것(랩 끝 평가에서 모든 코너가 함께 쓴다)."""
+    parts = ((lap.lead_in, len(lap.lead_in)), (lap.frames, len(lap.frames)))
+    return Unrolled(lap.lead_in + lap.frames, track_length_m, parts)
+
+
+def occurrence_unrolled(
+    lap: Lap, span: CornerSpan, next_head: Sequence[Frame], track_length_m: float
+) -> Unrolled:
+    """occurrence_samples(lap, span, next_head)를 펼쳐 둔 것(묶음별로 읽어 둔 배열을 재사용)."""
+    samples = occurrence_samples(lap, span, next_head)
+    rest = len(samples) - len(lap.lead_in) - len(lap.frames)
+    parts = ((lap.lead_in, len(lap.lead_in)), (lap.frames, len(lap.frames)), (next_head, rest))
+    return Unrolled(samples, track_length_m, parts)
+
+
+def corner_end_tracker(
+    lap: Lap, span: CornerSpan, *, unrolled: Unrolled | None = None
+) -> tuple[PositionTracker, float] | None:
     """lap에 진입한 span의 끝 위치(바퀴 단위)와, lap.lead_in + lap.frames까지 펼친 추적기.
 
     다음 랩 프레임의 pct를 추적기에 넣어 돌려받은 위치가 끝 위치 이상이면 코너 끝을 지난 것이다
     (출발선 직전 샘플이 새 랩 번호를 달고 와도 펼친 위치로 판단한다).
     """
-    track = _unroll(lap.lead_in + lap.frames, 1.0)
-    turn = _entry_turn(track, lap.number)
+    track, turn = _lap_track(lap, unrolled)
     if turn is None or not track.frames:
         return None
-    tracker = PositionTracker(track.turns[-1], track.frames[-1].lap_dist_pct)
+    tracker = PositionTracker(track.last_turn(), track.frames[-1].lap_dist_pct)
     return tracker, _corner_end(turn, span, 1.0)
 
 
-def line_tracker(lap: Lap) -> tuple[PositionTracker, float] | None:
+def line_tracker(
+    lap: Lap, *, unrolled: Unrolled | None = None
+) -> tuple[PositionTracker, float] | None:
     """lap 끝의 출발선 위치(바퀴 단위)와, lap.lead_in + lap.frames까지 펼친 추적기.
 
     다음 프레임의 pct를 넣어 돌려받은 위치가 출발선 위치 이상이면 실제로 출발선을 지난 것이다
     (랩 카운터가 일찍 바뀌어 새 랩 번호를 단 출발선 직전 샘플은 아직 지나지 않은 것).
     """
-    track = _unroll(lap.lead_in + lap.frames, 1.0)
-    turn = _entry_turn(track, lap.number)
+    track, turn = _lap_track(lap, unrolled)
     if turn is None or not track.frames:
         return None
-    return PositionTracker(track.turns[-1], track.frames[-1].lap_dist_pct), float(turn + 1)
+    return PositionTracker(track.last_turn(), track.frames[-1].lap_dist_pct), float(turn + 1)

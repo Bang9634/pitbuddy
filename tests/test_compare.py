@@ -563,3 +563,27 @@ def test_non_finite_throttle_at_apex_does_not_arm() -> None:
     )
     assert m is not None
     assert m.throttle_m is None
+
+
+def test_unrolled_reuse_matches_fresh_measurement() -> None:
+    # 랩을 한 번 펼쳐 모든 코너에 재사용해도(Unrolled, 묶음별 배열 재사용, 이분 탐색) 코너마다 새로
+    # 펼쳐 잰 것과 정확히 같아야 한다. 위치가 NaN인 샘플과 잠깐 뒤로 가는 샘플을 섞는다.
+    from pitbuddy.analysis.compare import Unrolled, lap_samples, line_tracker
+
+    laps = session_laps([{}, {"brake_shift_m": {2: -12}}, {}])
+    lap = laps[1]
+    frames = list(lap.frames)
+    k = next(i for i, f in enumerate(frames) if f.lap_dist_pct >= 0.45)
+    frames[k] = replace(frames[k], lap_dist_pct=float("nan"))
+    frames[k + 5] = replace(frames[k + 5], lap_dist_pct=frames[k + 2].lap_dist_pct)  # 뒤로
+    lap = replace(lap, frames=tuple(frames))
+    shared = lap_samples(lap, L)
+    for span in SPANS:
+        fresh = measure_corner(occurrence_samples(lap, span), lap.number, span, 0.0, L)
+        reused = measure_corner(shared.samples, lap.number, span, 0.0, L, unrolled=shared)
+        assert reused == fresh
+    other = Unrolled(shared.samples, L)  # 묶음 정보 없이 펼친 것도 같다
+    assert other.track(1.0).pos == shared.track(1.0).pos
+    a, b = line_tracker(lap), line_tracker(lap, unrolled=shared)
+    assert a is not None and b is not None
+    assert (a[0].turn, a[1]) == (b[0].turn, b[1])

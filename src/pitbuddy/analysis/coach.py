@@ -21,11 +21,13 @@ from typing import Literal
 from pitbuddy.analysis.compare import (
     CornerDelta,
     PositionTracker,
+    Unrolled,
     compare_occurrence,
     corner_end_tracker,
     crossing_lap_time,
+    lap_samples,
     line_tracker,
-    occurrence_samples,
+    occurrence_unrolled,
     previous_end_pct,
 )
 from pitbuddy.analysis.laps import PIT_SURFACES, Lap, LapSplitter
@@ -131,6 +133,7 @@ class _Awaiting:
     evaluation: LapEvaluation
     tracker: PositionTracker | None
     line: float  # 펼친 출발선 위치
+    unrolled: Unrolled  # 이 랩의 lead_in + frames를 펼친 것(모든 코너 평가가 함께 씀)
 
 
 class Coach:
@@ -151,10 +154,15 @@ class Coach:
         """
         self._corners = list(corners)
         self._by_number = {c.number: c for c in self._corners}
+        self._prev_end = {c.number: previous_end_pct(c, self._corners) for c in self._corners}
         self._length = track_length_m
         self._max_per_lap = max_per_lap
         self._splitter = splitter if splitter is not None else LapSplitter()
         self._reference = seed
+        # 레퍼런스 랩을 펼쳐 둔 것(랩마다 다시 펼치지 않게). seed는 여기서 미리 펼친다.
+        self._ref_unrolled = lap_samples(seed, track_length_m) if seed is not None else None
+        self._ref_unrolled_lap = seed
+        self._ref_late: dict[int, Unrolled] = {}  # 늦게 끝나는 코너의 레퍼런스 발생(코너 번호별)
         self._ref_time: float | None = None  # 레퍼런스 랩타임(출발선 통과 보간)
         self._ref_next: Lap | None = None  # 레퍼런스 바로 다음(이어진) 랩
         self._awaiting: _Awaiting | None = None
@@ -201,7 +209,7 @@ class Coach:
             pos = awaiting.tracker.update(frame.lap_dist_pct) if awaiting.tracker else None
             if pos is not None and pos >= awaiting.line:
                 time = crossing_lap_time(awaiting.evaluation.lap, self._head)
-                out += self._decide(awaiting.evaluation, time, frame, progress)
+                out += self._decide(awaiting, time, frame, progress)
             return out
         pending = self._pending
         if pending is not None:
@@ -225,9 +233,9 @@ class Coach:
         """판정·평가를 기다리는 랩을 head(그 다음 랩의 프레임)로 마저 끝낸다."""
         out: list[Message] = []
         if self._awaiting is not None:
-            evaluation = self._awaiting.evaluation
+            awaiting = self._awaiting
             out += self._decide(
-                evaluation, crossing_lap_time(evaluation.lap, head), frame, progress
+                awaiting, crossing_lap_time(awaiting.evaluation.lap, head), frame, progress
             )
         if self._pending is not None:
             out += self._resolve(head, frame, progress, final=True)
@@ -272,45 +280,57 @@ class Coach:
         self.evaluations.append(evaluation)
         if not lap.valid:
             return
-        found = line_tracker(lap)
+        unrolled = lap_samples(lap, self._length)
+        found = line_tracker(lap, unrolled=unrolled)
         tracker, line = found if found is not None else (None, math.inf)
-        self._awaiting = _Awaiting(evaluation, tracker, line)
+        self._awaiting = _Awaiting(evaluation, tracker, line, unrolled)
         self._head = []
 
-    def _ordinary_deltas(self, lap: Lap, ref: Lap) -> list[CornerDelta]:
+    def _reference_unrolled(self, ref: Lap) -> Unrolled:
+        u = self._ref_unrolled
+        if u is None or self._ref_unrolled_lap is not ref:
+            u = self._ref_unrolled = lap_samples(ref, self._length)
+            self._ref_unrolled_lap = ref
+        return u
+
+    def _ordinary_deltas(self, lap: Lap, ref: Lap, unrolled: Unrolled) -> list[CornerDelta]:
         deltas: list[CornerDelta] = []
+        ref_unrolled = self._reference_unrolled(ref)
         for span in self._corners:
             if _is_late(span):
                 continue
             d = compare_occurrence(
-                occurrence_samples(lap, span),
+                unrolled.samples,
                 lap.number,
-                occurrence_samples(ref, span),
+                ref_unrolled.samples,
                 ref.number,
                 span,
-                previous_end_pct(span, self._corners),
+                self._prev_end[span.number],
                 self._length,
+                unrolled=unrolled,
+                ref_unrolled=ref_unrolled,
             )
             if d is not None:
                 deltas.append(d)
         return deltas
 
     def _decide(
-        self, evaluation: LapEvaluation, crossing: float | None, frame: Frame, progress: float
+        self, awaiting: _Awaiting, crossing: float | None, frame: Frame, progress: float
     ) -> list[Message]:
         """랩타임이 정해졌다: 레퍼런스 판정, 일반 코너 평가, 늦게 끝나는 코너 대기 시작."""
         self._awaiting = None
+        evaluation, unrolled = awaiting.evaluation, awaiting.unrolled
         lap = evaluation.lap
         time = crossing if crossing is not None else lap.lap_time  # 통과를 감싸지 못하면 대체
         evaluation.lap_time = time
         ref = self._reference
         if ref is None:
-            self._promote(evaluation, time)
+            self._promote(evaluation, time, unrolled)
             return []
-        evaluation.deltas.extend(self._ordinary_deltas(lap, ref))
+        evaluation.deltas.extend(self._ordinary_deltas(lap, ref, unrolled))
         ref_time = self._ref_time if self._ref_time is not None else ref.lap_time
         if time < ref_time - REFERENCE_TIE_S:
-            self._promote(evaluation, time)
+            self._promote(evaluation, time, unrolled)
             return []
         late = [s for s in self._corners if _is_late(s)]
         if not late:
@@ -318,7 +338,7 @@ class Coach:
         tracker: PositionTracker | None = None
         ends: list[tuple[CornerSpan, float]] = []
         for span in late:
-            found = corner_end_tracker(lap, span)
+            found = corner_end_tracker(lap, span, unrolled=unrolled)
             if found is None:
                 continue  # 진입 바퀴를 모름: 이 코너는 평가하지 않는다
             tracker = tracker or found[0]
@@ -336,9 +356,12 @@ class Coach:
     def _has_pending(self) -> bool:
         return self._pending is not None
 
-    def _promote(self, evaluation: LapEvaluation, time: float) -> None:
+    def _promote(self, evaluation: LapEvaluation, time: float, unrolled: Unrolled) -> None:
         evaluation.promoted = True
         self._reference = evaluation.lap
+        self._ref_unrolled = unrolled
+        self._ref_unrolled_lap = evaluation.lap
+        self._ref_late = {}
         self._ref_time = time
         self._ref_next = None
         self._records.append(_LapRecord())  # 레퍼런스가 된 유효 랩도 "최근 유효 랩"에 든다
@@ -375,14 +398,22 @@ class Coach:
         if pending.ref_next is None:
             return None  # 레퍼런스 발생을 잴 다음 랩이 없다
         lap = pending.evaluation.lap
+        ref_u = self._ref_late.get(span.number)
+        if ref_u is None or pending.ref is not self._reference:
+            ref_u = occurrence_unrolled(pending.ref, span, pending.ref_next.frames, self._length)
+            if pending.ref is self._reference:
+                self._ref_late[span.number] = ref_u
+        lap_u = occurrence_unrolled(lap, span, head, self._length)
         return compare_occurrence(
-            occurrence_samples(lap, span, head),
+            lap_u.samples,
             lap.number,
-            occurrence_samples(pending.ref, span, pending.ref_next.frames),
+            ref_u.samples,
             pending.ref.number,
             span,
-            previous_end_pct(span, self._corners),
+            self._prev_end[span.number],
             self._length,
+            unrolled=lap_u,
+            ref_unrolled=ref_u,
         )
 
     def _select(self, evaluation: LapEvaluation, frame: Frame, progress: float) -> list[Message]:
