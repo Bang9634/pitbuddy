@@ -406,7 +406,8 @@ class Coach:
 
 코너 하나의 "발생"은 진입한 랩(entry lap)에 속한다. 평가 시점:
 - **출발선을 넘지 않는 코너**: 그 랩이 끝날 때(LapSplitter가 Lap을 낼 때) 한꺼번에 평가하고 아래 정책 1~7을 적용한다.
-- **출발선을 넘는 코너**(`end_pct < start_pct`): 다음 랩에서 그 코너 끝(`end_pct`)을 지나는 프레임에서 평가한다. samples = 진입 랩 프레임 + 다음 랩의 지금까지 프레임. 레퍼런스 발생 = 레퍼런스 랩에 진입한 발생(그 다음 랩 머리까지 저장해 둔다. 아직 없으면 평가하지 않음). 정책 3~5와 7을 적용하고, 진입 랩에 이미 낸 메시지가 `max_per_lap`개 미만일 때만 낸다. 진입 랩이 새 레퍼런스가 된 경우는 내지 않는다. `target_lap = 진입 랩 + 1`(다음 진입은 그 랩 끝에서 일어난다).
+- **출발선을 넘는 코너**(`end_pct < start_pct`): 다음 랩에서 그 코너 끝(`end_pct`)을 지나는 프레임에서 평가한다. samples = 진입 랩 프레임 + 다음 랩의 지금까지 프레임. 레퍼런스 발생 = 레퍼런스 랩에 진입한 발생(그 다음 랩 머리까지 저장해 둔다. 아직 없으면 평가하지 않음). 진입 랩이 유효(`valid`)하고 창이 깨끗해야 한다. 진입 랩이 새 레퍼런스가 된 경우는 후보가 아니다.
+- **순위는 함께 매긴다**: 트랙에 출발선을 넘는 코너가 있으면 랩 N이 끝났을 때 일반 코너 후보를 바로 내지 않고 보류했다가, 랩 N에 진입한 출발선 코너를 평가하는 순간(평가할 수 없게 된 순간 포함) 함께 정책 3~7을 적용해 한꺼번에 낸다. 그 코너를 지나기 전에는 말할 구간도 없으므로 늦어지는 것은 없다. 출발선 코너 메시지의 `target_lap = 진입 랩 + 1`(다음 진입은 그 랩 끝에서 일어난다).
 - 레퍼런스 랩 판정(가장 빠른 유효 랩)은 랩 단위 그대로다.
 
 정책 (순서대로):
@@ -434,7 +435,8 @@ def test_invalid_lap_silent():                 # off_track 랩 → []
 def test_sf_corner_advised_next_lap():         # corners=[(0.985,0.06,90), …] 세션, 3랩에서만 출발선 코너 brake_shift -12
                                                #  → 4랩 0.06을 지나는 프레임의 feed가 brake_early 메시지를 냄, target_lap == 4
 def test_sf_corner_dirty_head_skipped():       # 위와 같되 4랩 머리(0.02)에서 off_track → 메시지 없음
-def test_sf_corner_respects_entry_lap_limit(): # 진입 랩에서 이미 2개 냈으면 출발선 코너 메시지 없음
+def test_sf_corner_ranked_with_others():       # 진입 랩에 일반 코너 실수 2개 + 손실이 가장 큰 출발선 코너 실수 → 출발선 코너 포함 2개, 일반 코너 메시지는 4랩 0.06 이후에 나옴
+def test_sf_corner_needs_valid_entry_lap():    # 진입 랩이 다른 곳에서 off_track(무효) → 출발선 코너 메시지 없음
 def test_analyze_cli_runs(tmp_path, capsys):   # 합성 npz → 종료코드 0, 출력에 "coach.brake_early"
 def test_analyze_only_out_lap(tmp_path):       # 랩 1개짜리 파일 → 종료코드 0, 메시지 없음
 ```
@@ -619,7 +621,7 @@ class Engine:
     def run(self) -> None
 ```
 
-엔진은 재생 중 차가 어떤 코너 구간에 들어가면 `Player.stop`을 부른다(코너 안 무발화의 마지막 안전장치). 소스 스트림이 끝나면 세션 상태를 모두 버린다. 엔진 흐름: 트랙 파일을 찾으면 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `Coach.feed` → 나온 메시지를 `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. 코너·zone을 정하기 전(첫 유효 랩 전)에는 엔진의 LapSplitter로 첫 유효 랩을 찾는다. `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
+엔진은 재생 중 차가 어떤 코너 구간에 들어가면 `Player.stop`을 부른다(코너 안 무발화의 마지막 안전장치). 소스 스트림이 끝나면 세션 상태를 모두 버린다. 엔진 흐름: 트랙 파일을 찾으면 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `Coach.feed` → 나온 메시지를 `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. 코너·zone을 정하기 전(첫 유효 랩 전)에는 엔진의 LapSplitter로 첫 유효 랩을 찾으면서 프레임을 모아 두고, 코너가 정해지면 Coach를 만들어 **모아 둔 프레임을 처음부터 모두 feed**한다(첫 유효 랩을 레퍼런스 후보로 잃지 않기 위해). `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
 
 `pitbuddy replay FILE [--lang ko] [--voices DIR]... [--fast]`: 기본은 실시간 속도로 소리 재생. `--fast`는 sleep 없이 LogPlayer로 돌려 발화 기록 표를 출력.
 
@@ -630,6 +632,7 @@ def test_never_speaks_inside_corner():     # 모든 SpokenRecord의 [start_pct, 
 def test_at_most_two_coaching_per_lap():   # lap별 개수 ≤ 2
 def test_no_forced_stops_on_synthetic():   # 합성 세션에서 stop이 한 번도 불리지 않음(여유 규칙이 충분함)
 def test_sf_corner_session_acceptance():   # 출발선 코너가 있는 합성 세션에서도 위 세 조건 성립
+def test_first_valid_lap_becomes_reference(): # 트랙 파일 없는 세션: 엔진의 Coach.reference.number == 첫 유효 랩 번호(2) 이후 더 빠른 랩이 없으면
 def test_speaks_about_worst_corner():      # 코너 2 실수 랩 다음 랩의 첫 발화 params.corner == 2
 def test_replay_fast_cli(tmp_path, capsys):  # 종료코드 0, 출력에 발화 표
 ```

@@ -50,6 +50,9 @@ class NpzSource:
                 k: data[k] for k in data.files if k != "__meta__"
             }
         self._n = len(self._columns["session_time"])
+        for name, column in self._columns.items():
+            if column.ndim != 1 or len(column) != self._n:
+                raise ValueError(f"{path}: {name} 열의 길이·차원이 session_time과 다름")
         t = self._columns["session_time"]
         if not bool(np.all(np.isfinite(t))) or (self._n > 1 and not bool(np.all(t[1:] > t[:-1]))):
             raise ValueError(

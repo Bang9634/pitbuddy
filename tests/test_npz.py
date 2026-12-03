@@ -150,3 +150,16 @@ def test_npz_rejects_decreasing_unsigned_time(tmp_path: Path) -> None:
         )
     with pytest.raises(ValueError, match="session_time"):
         NpzSource(tmp_path / "s.npz")
+
+
+def test_npz_rejects_misaligned_columns(tmp_path: Path) -> None:
+    import numpy as np
+
+    write_npz(tmp_path / "s.npz", synthetic_session(), synthetic_session_frames([{}]))
+    with np.load(tmp_path / "s.npz") as data:
+        arrays = {k: data[k] for k in data.files}
+    arrays["speed"] = np.zeros(3)
+    with (tmp_path / "bad.npz").open("wb") as fh:
+        np.savez_compressed(fh, allow_pickle=False, **arrays)
+    with pytest.raises(ValueError, match="speed"):
+        NpzSource(tmp_path / "bad.npz")
