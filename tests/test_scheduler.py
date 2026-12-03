@@ -461,3 +461,36 @@ def test_duplicate_zones_counted_once(templates: Templates, pack: VoicePack) -> 
     s = make(templates, pack, zones)
     s.submit([coach()])
     assert s.tick(frame(2, 0.05), busy=False) is not None  # 0.50 진입 앞 두 번째 구간
+
+
+def test_overlapping_zones_count_as_one_window(templates: Templates, pack: VoicePack) -> None:
+    # 같은 직선을 겹치는 세 구간으로 적어도 접근 구간 하나로 센다.
+    zones = [
+        SpeakZone(0.92, 0.15),
+        SpeakZone(0.35, 0.42),
+        SpeakZone(0.38, 0.45),
+        SpeakZone(0.40, 0.44),
+    ]
+    s = make(templates, pack, zones)
+    s.submit([coach()])
+    assert s.tick(frame(2, 0.05), busy=False) is not None  # 0.50 진입 앞 두 번째 구간
+
+
+def test_adjacent_zones_across_line_merge(templates: Templates, pack: VoicePack) -> None:
+    # 0.90–1.0과 0.0–0.15는 출발선에서 이어지는 한 직선이다.
+    zones = [SpeakZone(0.90, 0.0), SpeakZone(0.0, 0.15), SpeakZone(0.35, 0.45)]
+    s = make(templates, pack, zones)
+    s.submit([coach()])
+    assert s.tick(frame(2, 0.05), busy=False) is not None
+
+
+def test_union_merges_all_overlaps_across_line(templates: Templates, pack: VoicePack) -> None:
+    zones = [
+        SpeakZone(0.92, 0.15),
+        SpeakZone(0.01, 0.02),
+        SpeakZone(0.04, 0.20),
+        SpeakZone(0.35, 0.45),
+    ]
+    s = make(templates, pack, zones)
+    s.submit([coach()])
+    assert s.tick(frame(2, 0.005), busy=False) is not None  # 0.92–0.20 하나 + 0.35–0.45
