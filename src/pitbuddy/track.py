@@ -1,5 +1,6 @@
 """트랙 파일(YAML): 손으로 다듬은 코너·발화 구간. 있으면 자동 분할보다 우선한다(엔진에서 처리)."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,8 @@ from pitbuddy.geometry import CornerSpan, SpeakZone, pct_in_span
 from pitbuddy.telemetry.frame import SessionInfo
 
 TRACK_FILE_SUFFIXES = (".yaml", ".yml")
+_HEADER_LINE = re.compile(r"^(track_id|config)\s*:(.*)$")
+_MISSING = object()
 
 
 @dataclass(frozen=True)
@@ -117,21 +120,48 @@ def _candidates(dirs: list[Path]) -> list[Path]:
     return paths
 
 
+def _header(text: str) -> dict[str, object]:
+    """본문을 YAML로 읽기 전에 최상위 track_id·config 줄만 읽는다.
+
+    본문이 깨져 있어도 어느 트랙의 파일인지 알 수 있다.
+    """
+    found: dict[str, object] = {}
+    for line in text.splitlines():
+        m = _HEADER_LINE.match(line)
+        if m is None or m.group(1) in found:
+            continue
+        try:
+            found[m.group(1)] = yaml.safe_load(m.group(2))
+        except yaml.YAMLError:
+            found[m.group(1)] = m.group(2).strip()
+    return found
+
+
+def _is_for(header: dict[str, object], session: SessionInfo) -> bool:
+    """이 세션의 트랙 파일인지. track_id는 따옴표로 감싸도 같은 값이면 일치로 본다(검증에서 거부).
+
+    config가 없거나 문자열이 아니면 어느 config인지 모르므로 일치로 보고 검증에서 거부한다.
+    """
+    track_id = header.get("track_id", _MISSING)
+    if track_id is _MISSING or isinstance(track_id, bool):
+        return False
+    if str(track_id).strip() != str(session.track_id):
+        return False
+    config = header.get("config", _MISSING)
+    return config == session.track_config if isinstance(config, str) else True
+
+
 def find_track_file(session: SessionInfo, dirs: list[Path]) -> TrackFile | None:
     """dirs 순서대로(폴더 안은 파일 이름 순) track_id와 config가 같은 첫 파일.
 
-    다른 트랙의 파일은 읽을 수 없어도 건너뛴다. 일치하는 파일이 잘못되었으면 ValueError.
+    본문을 검증하기 전에 머리(track_id·config)로 어느 트랙인지 먼저 정한다. 다른 트랙의 파일은
+    깨져 있어도 건너뛰고, 이 트랙의 파일이 잘못되었으면 파일 경로를 담은 ValueError.
     """
     for path in _candidates(dirs):
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
             continue
-        if not isinstance(data, Mapping):
-            continue
-        header = cast(Mapping[str, Any], data)
-        if header.get("track_id") == session.track_id and header.get("config") == (
-            session.track_config
-        ):
-            return _parse(header, str(path))
+        if _is_for(_header(text), session):
+            return load_track_file(path)
     return None

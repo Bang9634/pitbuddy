@@ -2,8 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from pitbuddy.analysis.track import TrackFile, find_track_file, load_track_file
 from pitbuddy.geometry import CornerSpan, SpeakZone
+from pitbuddy.track import TrackFile, find_track_file, load_track_file
 from tests.synthetic import synthetic_session
 
 TRACK_YAML = """\
@@ -148,3 +148,33 @@ def test_invalid_track_file(tmp_path: Path, text: str, match: str | None) -> Non
         return
     with pytest.raises(ValueError, match=match):
         load_track_file(path)
+
+
+def test_matching_file_with_broken_body_raises(tmp_path: Path) -> None:
+    broken = TRACK_YAML.replace("{number: 1, start_pct: 0.20, end_pct: 0.30}", "{number: 1, [")
+    write(tmp_path / "mine.yaml", broken)
+    with pytest.raises(ValueError, match="mine.yaml"):
+        find_track_file(synthetic_session(), [tmp_path])
+
+
+def test_matching_file_without_config_raises(tmp_path: Path) -> None:
+    write(tmp_path / "mine.yaml", TRACK_YAML.replace('config: ""\n', ""))
+    with pytest.raises(ValueError, match="mine.yaml.*config"):
+        find_track_file(synthetic_session(), [tmp_path])
+
+
+def test_matching_file_with_quoted_id_raises(tmp_path: Path) -> None:
+    write(tmp_path / "mine.yaml", TRACK_YAML.replace("999999", '"999999"'))
+    with pytest.raises(ValueError, match="mine.yaml.*track_id"):
+        find_track_file(synthetic_session(), [tmp_path])
+
+
+def test_other_track_with_broken_body_skipped(tmp_path: Path) -> None:
+    other = TRACK_YAML.replace("999999", "5").replace("speak_zones:", "speak_zones: [\n")
+    write(tmp_path / "a_other.yaml", other)
+    other_config = TRACK_YAML.replace('config: ""', "config: Oval").replace(
+        "corners:", "corners: {"
+    )
+    write(tmp_path / "b_oval.yaml", other_config)
+    write(tmp_path / "c.yaml", TRACK_YAML)
+    assert find_track_file(synthetic_session(), [tmp_path]) == EXPECTED

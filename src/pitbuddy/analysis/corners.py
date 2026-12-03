@@ -4,6 +4,7 @@
 평활·극값·경계 탐색을 모두 그 배열에서 한다. 그래서 출발선을 넘는 코너도 한 덩어리로 잡힌다.
 """
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -12,6 +13,7 @@ from scipy.signal import find_peaks
 
 from pitbuddy.analysis.laps import Lap
 from pitbuddy.geometry import CornerSpan, SpeakZone, pct_in_span
+from pitbuddy.telemetry.frame import Frame
 
 FloatArray = NDArray[np.float64]
 
@@ -22,7 +24,8 @@ BRAKE_ON = 0.10
 FULL_THROTTLE = 0.98
 STRAIGHT_STEERING = 0.05  # rad
 SPEED_DROP = 0.03  # 브레이크 없는 코너의 시작: 직전 극대점보다 3% 느려진 지점
-MAX_PLATEAU_TOL = 0.05  # m/s. 극대점 높이와 이만큼 차이 나는 구간은 같은 극대점으로 본다
+# 극대점 탐색에서 같은 속도로 보는 차이(m/s). 평활 후 부동소수 잡음만 무시한다.
+SPEED_EPS = 1e-6
 MIN_SPEAK_S = 2.0
 _MIN_SPEED = 0.1  # 시간 계산에서 0으로 나누지 않기 위한 하한(m/s)
 
@@ -39,17 +42,17 @@ class _Resampled:
     steering: FloatArray
 
 
-def _track_length(lap: Lap) -> float:
-    ratios = [f.lap_dist / f.lap_dist_pct for f in lap.frames if f.lap_dist_pct > 0.05]
-    return float(np.median(ratios)) if ratios else 0.0
+def _finite(f: Frame) -> bool:
+    return all(math.isfinite(x) for x in (f.lap_dist_pct, f.speed, f.brake, f.throttle, f.steering))
 
 
-def _resample(lap: Lap) -> _Resampled | None:
-    length = _track_length(lap)
-    n = round(length / RESAMPLE_M)
-    if n < 3 * SMOOTH_M or len(lap.frames) < 2:
+def _resample(lap: Lap, track_length_m: float) -> _Resampled | None:
+    if not math.isfinite(track_length_m):
         return None
-    frames = sorted(lap.frames, key=lambda f: f.lap_dist_pct % 1.0)
+    n = round(track_length_m / RESAMPLE_M)
+    frames = sorted((f for f in lap.frames if _finite(f)), key=lambda f: f.lap_dist_pct % 1.0)
+    if n < 3 * SMOOTH_M or len(frames) < 2:
+        return None
     pct = np.array([f.lap_dist_pct % 1.0 for f in frames])
     grid = np.arange(n) / n
 
@@ -77,21 +80,33 @@ def _minima(r: _Resampled) -> list[int]:
     return [int(p) for p in peaks if r.n <= p < 2 * r.n]
 
 
-def _max_between(r: _Resampled, a: int, b: int) -> tuple[int, int]:
-    """두 극소점 a < b 사이 속도 극대점의 (처음, 마지막) 인덱스. 평평한 극대점은 구간으로 본다."""
-    seg = r.speed[a : b + 1]
-    top = np.flatnonzero(seg >= seg.max() - MAX_PLATEAU_TOL)
-    return a + int(top[0]), a + int(top[-1])
+def _climb(speed: FloatArray, start: int, stop: int) -> int:
+    """start에서 stop 쪽으로 처음 만나는 속도 극대점(stop을 넘지 않음).
+
+    속도가 줄지 않는 동안 걸어가고(평평한 바닥·꼭대기는 지나감), 걸어온 길에서 최고 속도에
+    처음 닿은 지점을 돌려준다. 그래서 평평한 꼭대기에서는 start에 가까운 끝이 된다.
+    """
+    seg = speed[start : stop + 1] if stop >= start else speed[stop : start + 1][::-1]
+    falling = np.flatnonzero(seg[1:] < seg[:-1] - SPEED_EPS)
+    walked = seg[: int(falling[0]) + 1] if falling.size else seg
+    peak = int(np.flatnonzero(walked >= walked.max() - SPEED_EPS)[0])
+    return start + peak if stop >= start else start - peak
 
 
 def _entry(r: _Resampled, lo: int, minimum: int) -> int:
-    """[lo, minimum]에서 마지막으로 브레이크를 밟기 시작한 지점. 없으면 3% 감속 지점."""
+    """[lo, minimum]에서 마지막으로 브레이크를 밟기 시작한 지점.
+
+    브레이크가 없으면 속도가 lo(직전 극대점)보다 3% 떨어지는 지점, 3%까지 떨어지지 않는 얕은
+    코너면 감속이 시작되는 lo.
+    """
     on = r.brake[lo : minimum + 1] >= BRAKE_ON
     starts = np.flatnonzero(on & ~np.concatenate([[False], on[:-1]]))
     if starts.size:
         return lo + int(starts[-1])
-    ref = r.speed[lo]
-    still_fast = np.flatnonzero(r.speed[lo : minimum + 1] >= (1 - SPEED_DROP) * ref)
+    threshold = (1 - SPEED_DROP) * r.speed[lo]
+    if r.speed[minimum] >= threshold:
+        return lo
+    still_fast = np.flatnonzero(r.speed[lo : minimum + 1] >= threshold)
     return lo + int(still_fast[-1])
 
 
@@ -103,9 +118,13 @@ def _exit(r: _Resampled, minimum: int, hi: int) -> int:
     return minimum + int(hits[0]) if hits.size else hi
 
 
-def segment_corners(lap: Lap) -> list[CornerSpan]:
-    """랩의 속도 극소점마다 코너 하나. 번호는 시작 위치(lap_dist) 순서로 1부터."""
-    r = _resample(lap)
+def segment_corners(lap: Lap, track_length_m: float) -> list[CornerSpan]:
+    """랩의 속도 극소점마다 코너 하나. 번호는 시작 위치(lap_dist) 순서로 1부터.
+
+    각 코너는 바로 앞·뒤의 속도 극대점(이웃한 극소점 사이에서 가장 높은 점이 아니라 가장 가까운
+    극대점) 안에서 진입·탈출 지점을 찾는다.
+    """
+    r = _resample(lap, track_length_m)
     if r is None:
         return []
     mins = _minima(r)
@@ -118,12 +137,13 @@ def segment_corners(lap: Lap) -> list[CornerSpan]:
 
     bounds: list[list[int]] = []
     for m, p, q in zip(mins, prev_mins, next_mins, strict=True):
-        _, falling = _max_between(r, p, m)
-        rising, _ = _max_between(r, m, q)
-        bounds.append([_entry(r, falling, m), _exit(r, m, rising)])
+        lo = _climb(r.speed, m, p)
+        hi = _climb(r.speed, m, q)
+        bounds.append([_entry(r, lo, m), _exit(r, m, hi)])
 
-    # 인접 코너가 겹치면 두 극소점의 중간에서 자른다(원형). 지금의 탐색 창(끝 ≤ 다음 극대점의
-    # 처음 ≤ 다음 코너 탐색 시작)으로는 겹칠 수 없지만, 규칙을 바꿀 때를 위한 안전장치다.
+    # 인접 코너가 겹치면 두 극소점의 중간에서 자른다(원형). 지금의 탐색 창(끝 ≤ 뒤쪽 첫 극대점
+    # ≤ 다음 코너 앞쪽 마지막 극대점 ≤ 다음 코너 시작)으로는 겹칠 수 없지만, 규칙을 바꿀 때를 위한
+    # 안전장치다.
     for i in range(k):
         j = (i + 1) % k
         shift = r.n if j == 0 else 0
@@ -136,12 +156,26 @@ def segment_corners(lap: Lap) -> list[CornerSpan]:
     return [CornerSpan(i, s, e) for i, (s, e) in enumerate(spans, start=1)]
 
 
-def derive_speak_zones(lap: Lap, corners: list[CornerSpan]) -> list[SpeakZone]:
+def _clip(zone: SpeakZone, corners: list[CornerSpan]) -> SpeakZone | None:
+    """격자 단위로 찾은 구간을 코너의 정확한 경계로 잘라 겹치지 않게 한다."""
+    start, end = zone.start_pct, zone.end_pct
+    for c in corners:
+        if pct_in_span(start, c.start_pct, c.end_pct):
+            start = c.end_pct
+        if pct_in_span(c.start_pct, start, end):
+            end = c.start_pct
+    return None if start == end else SpeakZone(start, end)
+
+
+def derive_speak_zones(
+    lap: Lap, corners: list[CornerSpan], track_length_m: float
+) -> list[SpeakZone]:
     """코너 밖에서 풀 스로틀·브레이크 0·핸들 곧음이 2.0초 이상 이어지는 구간.
 
     시작 위치 순서로 돌려준다. 랩 전체가 조건을 만족하면 [SpeakZone(0.0, 1.0)].
+    구간의 경계는 코너의 정확한 경계로 잘라 코너와 겹치지 않는다.
     """
-    r = _resample(lap)
+    r = _resample(lap, track_length_m)
     if r is None:
         return []
     n = r.n
@@ -174,7 +208,7 @@ def derive_speak_zones(lap: Lap, corners: list[CornerSpan]) -> list[SpeakZone]:
                 run_start, run_time = i, 0.0
             run_time += float(seconds[i])
         elif run_start is not None:
-            if run_time >= MIN_SPEAK_S:
-                zones.append(SpeakZone(run_start / n, i / n))
+            if run_time >= MIN_SPEAK_S and (z := _clip(SpeakZone(run_start / n, i / n), corners)):
+                zones.append(z)
             run_start = None
     return sorted(zones, key=lambda z: z.start_pct)
