@@ -29,6 +29,19 @@ def test_import_scanner_catches_indirect_forms() -> None:
     ]
 
 
+def _package_of(path: Path) -> str:
+    """파일이 속한 패키지 이름(상대 import 해석용). __init__.py는 자기 디렉터리가 패키지다."""
+    rel = path.relative_to(TELEMETRY.parent.parent).with_suffix("")
+    parts = list(rel.parts)
+    parts.pop()  # 모듈 이름(또는 __init__) 제거
+    return ".".join(parts)
+
+
+def test_package_of_nested() -> None:
+    assert _package_of(TELEMETRY / "frame.py") == "pitbuddy.telemetry"
+    assert _package_of(TELEMETRY / "adapters" / "x.py") == "pitbuddy.telemetry.adapters"
+
+
 def _inside_telemetry(module: str) -> bool:
     return module == "pitbuddy.telemetry" or module.startswith("pitbuddy.telemetry.")
 
@@ -41,8 +54,8 @@ def test_sibling_prefix_is_not_inside() -> None:
 def test_telemetry_imports_nothing_else() -> None:
     offenders = [
         f"{p.name}: {m}"
-        for p in TELEMETRY.glob("*.py")
-        for m in _imported_modules(p.read_text(encoding="utf-8"))
+        for p in TELEMETRY.rglob("*.py")
+        for m in _imported_modules(p.read_text(encoding="utf-8"), _package_of(p))
         if m.split(".")[0] == "pitbuddy" and not _inside_telemetry(m)
     ]
     assert offenders == []

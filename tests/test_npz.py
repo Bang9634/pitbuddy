@@ -163,3 +163,35 @@ def test_npz_rejects_misaligned_columns(tmp_path: Path) -> None:
         np.savez_compressed(fh, allow_pickle=False, **arrays)
     with pytest.raises(ValueError, match="speed"):
         NpzSource(tmp_path / "bad.npz")
+
+
+def _rewrite(tmp_path: Path, change: dict[str, object], drop: tuple[str, ...] = ()) -> Path:
+    import numpy as np
+
+    write_npz(tmp_path / "s.npz", synthetic_session(), synthetic_session_frames([{}]))
+    with np.load(tmp_path / "s.npz") as data:
+        arrays = {k: data[k] for k in data.files if k not in drop}
+    arrays.update(change)  # type: ignore[arg-type]
+    out = tmp_path / "x.npz"
+    with out.open("wb") as fh:
+        np.savez_compressed(fh, allow_pickle=False, **arrays)  # type: ignore[arg-type]
+    return out
+
+
+def test_npz_rejects_missing_required(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="speed"):
+        NpzSource(_rewrite(tmp_path, {}, drop=("speed",)))
+
+
+def test_npz_ignores_unknown_arrays(tmp_path: Path) -> None:
+    import numpy as np
+
+    path = _rewrite(tmp_path, {"car_idx_lap_dist_pct": np.zeros((10, 64))})
+    assert len(list(NpzSource(path).frames())) > 0
+
+
+def test_npz_ignores_mask_on_required(tmp_path: Path) -> None:
+    import numpy as np
+
+    path = _rewrite(tmp_path, {"__mask__session_time": np.zeros(1, dtype=bool)})
+    assert all(f.session_time is not None for f in NpzSource(path).frames())

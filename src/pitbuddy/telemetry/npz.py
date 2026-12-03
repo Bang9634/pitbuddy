@@ -46,9 +46,15 @@ class NpzSource:
             if meta["version"] != _FORMAT_VERSION:
                 raise ValueError(f"지원하지 않는 npz 형식 버전: {meta['version']}")
             self._session = SessionInfo(**meta["session"])
+            known = {f.name for f in fields(Frame)}
+            wanted = known | {_MASK + name for name in _OPTIONAL}
+            # 모르는 배열(이후 버전에서 추가된 채널)은 읽지 않는다.
             self._columns: dict[str, np.ndarray[Any, Any]] = {
-                k: data[k] for k in data.files if k != "__meta__"
+                k: data[k] for k in data.files if k in wanted
             }
+        missing = sorted(known - set(_OPTIONAL) - self._columns.keys())
+        if missing:
+            raise ValueError(f"{path}: 필수 열 없음 {missing}")
         self._n = len(self._columns["session_time"])
         for name, column in self._columns.items():
             if column.ndim != 1 or len(column) != self._n:

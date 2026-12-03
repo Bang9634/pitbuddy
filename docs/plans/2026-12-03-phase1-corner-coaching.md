@@ -291,7 +291,7 @@ def load_track_file(path: Path) -> TrackFile
 def find_track_file(session: SessionInfo, dirs: list[Path]) -> TrackFile | None   # track_id+config 일치
 ```
 
-`segment_corners` 알고리즘: 속도를 1m 간격으로 재표본화하고 15m 이동평균 → `scipy.signal.find_peaks(-speed, prominence=8/3.6)`로 극소점. 각 극소점에서 **실제 진입·탈출 지점**으로 경계를 잡는다(속도 극대점은 탐색 한계로만 쓴다):
+`segment_corners` 알고리즘: 속도를 1m 간격으로 재표본화하고 15m 이동평균(트랙은 원형이므로 재표본화·평활·극값·경계 탐색 모두 **출발선을 이어 붙인 원형 배열**에서 한다. 예: 배열을 세 번 이어 붙여 가운데만 쓰기) → `scipy.signal.find_peaks(-speed, prominence=8/3.6)`로 극소점. 각 극소점에서 **실제 진입·탈출 지점**으로 경계를 잡는다(속도 극대점은 탐색 한계로만 쓴다):
 - 시작 = 극소점 이전(직전 극대점까지) 마지막으로 `brake >= 0.10`이 시작된 지점. 브레이크가 없으면 속도가 직전 극대점보다 3% 떨어지기 시작한 지점.
 - 끝 = 극소점 이후 다음 속도 극대점까지 안에서 `throttle >= 0.98`이고 `|steering| < 0.05 rad`가 처음 함께 성립한 지점(풀 스로틀이어도 핸들을 꺾고 있으면 아직 코너). 그 안에 없으면 다음 속도 극대점.
 - 인접 코너가 겹치면 두 극소점의 중간에서 자른다. 번호는 lap_dist 순서대로 1부터, 출발선에 걸친 코너는 `end < start`. 극소점이 없으면 빈 리스트.
@@ -317,7 +317,8 @@ def test_segments_three_synthetic_corners():   # 3개, 각 시작이 합성 브�
 def test_corners_leave_straights():            # 합성 랩에서 derive_speak_zones 결과가 3개 이상, 코너와 겹침 없음
 def test_straight_only_lap_has_no_corners():   # 코너 없는 합성 랩(오벌 흉내) → []
 def test_speak_zones_avoid_corners():          # 모든 zone이 어떤 코너와도 겹치지 않음
-def test_corner_across_sf_line():              # corners=[SyntheticCorner(0.985, 0.06, 90)](정점이 출발선 뒤) → 하나의 CornerSpan(end<start)
+def test_corner_across_sf_line():              # corners=[SyntheticCorner(0.985, 0.06, 90)](정점이 출발선 뒤) → 하나의 CornerSpan(end<start), 시작 ≈ 0.985
+def test_corner_ending_at_line_measured():     # 끝이 1.0에 닿는 코너도 next_head 첫 샘플로 측정됨(None 아님)
 def test_partial_throttle_exit_falls_back():   # 탈출 스로틀이 0.98에 못 미치는 랩 → 끝 = 다음 속도 극대점
 def test_full_throttle_while_steering_is_corner(): # 기본 합성 랩: 코너 1의 끝 ≥ 조향이 0이 되는 지점(0.30), 발화 구간이 그 앞에서 시작하지 않음
 def test_find_track_file_by_id(tmp_path):      # 위 YAML 저장 → 찾음 / 다른 id → None
@@ -359,7 +360,8 @@ def measure_corner(samples: Sequence[Frame], entry_lap: int, span: CornerSpan, p
     # 거리는 lap 번호가 바뀔 때 track_length_m을 더해 펼친 뒤 "entry_lap의 코너 시작" 기준으로 잰다.
     # 창의 시작·끝을 샘플이 감싸지 못하거나 window_is_clean(창)이 False면 None
 def occurrence_samples(lap: Lap, span: CornerSpan, next_head: Sequence[Frame] = ()) -> tuple[Frame, ...]
-    # lap에 진입한 코너의 samples = lap.lead_in + lap.frames (+ 출발선을 넘는 코너면 next_head)
+    # lap에 진입한 코너의 samples = lap.lead_in + lap.frames + next_head
+    # next_head: 다음 랩의 머리. 출발선을 넘는 코너는 코너 끝까지, 그 밖의 코너도 창 끝이 랩 마지막 샘플 뒤면 다음 랩 첫 샘플을 넣는다
 def compare_laps(lap: Lap, ref: Lap, corners: list[CornerSpan], track_length_m: float) -> list[CornerDelta]
     # 출발선을 넘지 않는 코너만. 어느 한쪽이 None인 코너는 결과에서 뺀다
 def compare_occurrence(samples: Sequence[Frame], entry_lap: int, ref_samples: Sequence[Frame], ref_entry_lap: int,
@@ -398,8 +400,9 @@ def test_dirty_window_returns_none():          # 창 안에 off_track 프레임 
 ```python
 MAX_BRAKE_ADVICE_M = 10
 class Coach:
-    def __init__(self, corners: list[CornerSpan], track_length_m: float, max_per_lap: int = 2) -> None
-    def feed(self, frame: Frame) -> list[Message]   # 내부에 LapSplitter를 둔다. 레퍼런스 갱신 포함
+    def __init__(self, corners: list[CornerSpan], track_length_m: float, max_per_lap: int = 2,
+                 seed: Lap | None = None, splitter: LapSplitter | None = None) -> None
+    def feed(self, frame: Frame) -> list[Message]   # 내부 LapSplitter(넘겨받거나 새로). 레퍼런스 갱신 포함
     @property
     def reference(self) -> Lap | None
 ```
@@ -621,7 +624,7 @@ class Engine:
     def run(self) -> None
 ```
 
-엔진은 재생 중 차가 어떤 코너 구간에 들어가면 `Player.stop`을 부른다(코너 안 무발화의 마지막 안전장치). 소스 스트림이 끝나면 세션 상태를 모두 버린다. 엔진 흐름: 트랙 파일을 찾으면 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `Coach.feed` → 나온 메시지를 `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. 코너·zone을 정하기 전(첫 유효 랩 전)에는 엔진의 LapSplitter로 첫 유효 랩을 찾으면서 프레임을 모아 두고, 코너가 정해지면 Coach를 만들어 **모아 둔 프레임을 처음부터 모두 feed**한다(첫 유효 랩을 레퍼런스 후보로 잃지 않기 위해). `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
+엔진은 재생 중 차가 어떤 코너 구간에 들어가면 `Player.stop`을 부른다(코너 안 무발화의 마지막 안전장치). 소스 스트림이 끝나면 세션 상태를 모두 버린다. 엔진 흐름: 트랙 파일을 찾으면 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `Coach.feed` → 나온 메시지를 `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. 코너·zone을 정하기 전(첫 유효 랩 전)에는 엔진의 LapSplitter로 첫 유효 랩을 찾는다. 찾으면 `Coach(..., seed=첫 유효 Lap)`로 만들어 그 랩을 레퍼런스로 넣고, LapSplitter 상태(직전 랩 번호, 현재 랩 프레임)를 Coach에 넘긴다. 프레임을 처음부터 쌓아 두지 않는다(피트에 오래 있어도 메모리가 늘지 않게). **코너 안에서는 새 재생도 시작하지 않는다**: 현재 위치가 어떤 코너 구간이면 `Scheduler.tick`을 부르지 않는다(트랙 파일의 zone이 코너와 겹쳐도 안전). `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
 
 `pitbuddy replay FILE [--lang ko] [--voices DIR]... [--fast]`: 기본은 실시간 속도로 소리 재생. `--fast`는 sleep 없이 LogPlayer로 돌려 발화 기록 표를 출력.
 
@@ -633,6 +636,7 @@ def test_at_most_two_coaching_per_lap():   # lap별 개수 ≤ 2
 def test_no_forced_stops_on_synthetic():   # 합성 세션에서 stop이 한 번도 불리지 않음(여유 규칙이 충분함)
 def test_sf_corner_session_acceptance():   # 출발선 코너가 있는 합성 세션에서도 위 세 조건 성립
 def test_first_valid_lap_becomes_reference(): # 트랙 파일 없는 세션: 엔진의 Coach.reference.number == 첫 유효 랩 번호(2) 이후 더 빠른 랩이 없으면
+def test_no_new_playback_inside_corner():  # 코너와 겹치는 zone을 가진 트랙 파일 → 코너 안에서 시작된 발화 0
 def test_speaks_about_worst_corner():      # 코너 2 실수 랩 다음 랩의 첫 발화 params.corner == 2
 def test_replay_fast_cli(tmp_path, capsys):  # 종료코드 0, 출력에 발화 표
 ```
