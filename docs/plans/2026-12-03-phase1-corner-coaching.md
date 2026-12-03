@@ -240,8 +240,11 @@ class Lap:
     lap_time: float              # 마지막 프레임 - 첫 프레임 session_time
     valid: bool
     invalid_reason: str | None   # "first", "pit", "off_track", "incident", "incomplete", "lap_jump"
-    lead_in: tuple[Frame, ...]   # 직전 랩의 마지막 400m 프레임(첫 랩이면 빈 튜플). 출발선 근처 코너 비교용
-    lead_in_clean: bool          # lead_in에 pit·off_track·incident 사유에 해당하는 프레임이 없고 랩 번호가 이어지면 True
+    lead_in: tuple[Frame, ...]   # 직전 랩의 전체 프레임. 랩 번호가 이어지지 않거나 첫 랩이면 ()
+
+def window_is_clean(frames: Sequence[Frame]) -> bool
+    # 비교 창 안의 프레임이 모두 정상 주행인지: on_pit_road False, track_surface가 -1·0·1·2가 아님(None이면 건너뜀),
+    # incidents 증가 없음(None이면 건너뜀), 랩 번호가 1씩만 증가
 
 class LapSplitter:
     def feed(self, frame: Frame) -> Lap | None   # 랩이 끝나는 프레임에서 완성된 Lap 반환
@@ -258,8 +261,9 @@ def test_pit_lap_invalid():                    # pit=True → "pit"
 def test_missing_surface_skips_rule():         # track_surface=None 프레임 → valid
 def test_lap_jump_invalid_then_recovers():     # 랩 번호 2→4 → 4는 "lap_jump", 5는 valid
 def test_not_in_world_is_pit():                # track_surface=-1 프레임 → "pit"
-def test_lead_in_is_previous_lap_tail():       # 두 번째 랩의 lead_in 길이 ≈ 400m, 첫 랩은 ()
-def test_lead_in_dirty_after_off_track_tail(): # 직전 랩 끝 400m 안에서 off_track → 다음 랩 lead_in_clean is False (랩 자체는 valid 가능)
+def test_lead_in_is_previous_lap():            # 두 번째 랩의 lead_in == 첫 랩 프레임, 첫 랩은 ()
+def test_lead_in_empty_after_lap_jump():       # 랩 2→4 → 4의 lead_in == ()
+def test_window_is_clean_rules():              # off_track·pit·incident 증가·랩 번호 건너뜀 각각 False, 정상 True
 ```
 
 - [ ] **Step 2~4:** 실패 확인 → 구현 → `uv run pytest tests/test_laps.py -v` 통과
@@ -349,10 +353,17 @@ class CornerDelta:
     throttle_m: float | None     # lap - ref. 양수 = 늦게 밟음
     loss_s: float                # lap - ref. 양수 = 잃음
 
-def measure_corner(lap: Lap, span: CornerSpan, prev_end_pct: float, track_length_m: float) -> CornerMetrics | None
-    # 창이 lead_in을 써야 하는데 lead_in이 없거나 lead_in_clean이 False면 None
+def measure_corner(samples: Sequence[Frame], entry_lap: int, span: CornerSpan, prev_end_pct: float,
+                   track_length_m: float) -> CornerMetrics | None
+    # samples: entry_lap에 진입한 이 코너의 비교 창을 포함하는 연속 프레임(직전 랩 꼬리 ~ 다음 랩 머리 가능).
+    # 거리는 lap 번호가 바뀔 때 track_length_m을 더해 펼친 뒤 "entry_lap의 코너 시작" 기준으로 잰다.
+    # 창의 시작·끝을 샘플이 감싸지 못하거나 window_is_clean(창)이 False면 None
+def occurrence_samples(lap: Lap, span: CornerSpan, next_head: Sequence[Frame] = ()) -> tuple[Frame, ...]
+    # lap에 진입한 코너의 samples = lap.lead_in + lap.frames (+ 출발선을 넘는 코너면 next_head)
 def compare_laps(lap: Lap, ref: Lap, corners: list[CornerSpan], track_length_m: float) -> list[CornerDelta]
-    # 어느 한쪽이 None인 코너는 결과에서 뺀다
+    # 출발선을 넘지 않는 코너만. 어느 한쪽이 None인 코너는 결과에서 뺀다
+def compare_occurrence(samples: Sequence[Frame], entry_lap: int, ref_samples: Sequence[Frame], ref_entry_lap: int,
+                       span: CornerSpan, prev_end_pct: float, track_length_m: float) -> CornerDelta | None
 ```
 
 - [ ] **Step 1: 실패하는 테스트**
@@ -365,9 +376,10 @@ def test_brake_early_detected():
 def test_identical_laps_zero_delta():          # 모든 loss_s ≈ 0 (abs 0.005)
 def test_min_speed_delta():                    # min_speed_delta_kmh={3: -5} → min_speed*3.6 ≈ -5 (abs 1)
 def test_no_brake_corner_returns_none():       # 브레이크 없는 구간 → brake_m is None
-def test_corner_across_sf_uses_lead_in():      # 출발선 코너 + brake_shift -12 → brake_m ≈ -12 (abs 2), 한 바퀴 차이 아님
+def test_corner_across_sf_measured_unrolled(): # 출발선 코너(0.985→0.06), 진입 랩 brake_shift -12 → compare_occurrence의 brake_m ≈ -12 (abs 2), 한 바퀴 차이 아님
+def test_corner_near_start_uses_lead_in():     # 시작 0.02인 코너: 창(start-150m)이 직전 랩으로 넘어감 → lead_in으로 측정, lead_in이 ()면 None
 def test_close_corner_ignores_previous_brake():# 코너 사이가 짧은 합성 트랙에서 앞 코너만 brake_shift → 뒤 코너 brake_m ≈ 0, loss_s ≈ 0
-def test_dirty_lead_in_skips_sf_corner():      # lead_in_clean=False인 랩 → 출발선 코너가 결과에 없음
+def test_dirty_window_returns_none():          # 창 안에 off_track 프레임 → None (창 밖의 off_track은 영향 없음)
 ```
 
 - [ ] **Step 2~4:** 실패 확인 → 구현 → 통과
@@ -387,13 +399,18 @@ def test_dirty_lead_in_skips_sf_corner():      # lead_in_clean=False인 랩 → 
 MAX_BRAKE_ADVICE_M = 10
 class Coach:
     def __init__(self, corners: list[CornerSpan], track_length_m: float, max_per_lap: int = 2) -> None
-    def on_lap(self, lap: Lap) -> list[Message]   # 레퍼런스 갱신 포함
+    def feed(self, frame: Frame) -> list[Message]   # 내부에 LapSplitter를 둔다. 레퍼런스 갱신 포함
     @property
     def reference(self) -> Lap | None
 ```
 
+코너 하나의 "발생"은 진입한 랩(entry lap)에 속한다. 평가 시점:
+- **출발선을 넘지 않는 코너**: 그 랩이 끝날 때(LapSplitter가 Lap을 낼 때) 한꺼번에 평가하고 아래 정책 1~7을 적용한다.
+- **출발선을 넘는 코너**(`end_pct < start_pct`): 다음 랩에서 그 코너 끝(`end_pct`)을 지나는 프레임에서 평가한다. samples = 진입 랩 프레임 + 다음 랩의 지금까지 프레임. 레퍼런스 발생 = 레퍼런스 랩에 진입한 발생(그 다음 랩 머리까지 저장해 둔다. 아직 없으면 평가하지 않음). 정책 3~5와 7을 적용하고, 진입 랩에 이미 낸 메시지가 `max_per_lap`개 미만일 때만 낸다. 진입 랩이 새 레퍼런스가 된 경우는 내지 않는다. `target_lap = 진입 랩 + 1`(다음 진입은 그 랩 끝에서 일어난다).
+- 레퍼런스 랩 판정(가장 빠른 유효 랩)은 랩 단위 그대로다.
+
 정책 (순서대로):
-1. 무효 랩 → `[]`. 레퍼런스 없음 → 이 랩이 레퍼런스가 되고 `[]`.
+1. 무효 랩 → `[]`. 레퍼런스 없음 → 이 랩이 레퍼런스가 되고 `[]`. 유효 랩이어도 창이 깨끗하지 않은 코너(`measure_corner`가 None)는 후보에서 뺀다.
 2. 이 랩이 레퍼런스보다 빠르면 → 레퍼런스 교체, `[]` (칭찬 여부는 미정).
 3. `loss_s >= 0.05`인 코너만 후보. 각 후보의 유형:
    `brake_m <= -5` → `coach.brake_early` / `brake_m >= 5` → `coach.brake_late` / `min_speed*3.6 <= -3` → `coach.min_speed_low` / `throttle_m >= 10` → `coach.throttle_late` / 그 외 → `coach.time_loss`
@@ -414,6 +431,10 @@ def test_repeat_suppressed_on_third():         # 같은 실수 3랩 연속 → �
 def test_max_two_per_lap():                    # 세 코너 모두 실수 → 2개, loss 큰 순
 def test_brake_advice_capped():                # brake_shift {1:-30} → distance_m == 10
 def test_invalid_lap_silent():                 # off_track 랩 → []
+def test_sf_corner_advised_next_lap():         # corners=[(0.985,0.06,90), …] 세션, 3랩에서만 출발선 코너 brake_shift -12
+                                               #  → 4랩 0.06을 지나는 프레임의 feed가 brake_early 메시지를 냄, target_lap == 4
+def test_sf_corner_dirty_head_skipped():       # 위와 같되 4랩 머리(0.02)에서 off_track → 메시지 없음
+def test_sf_corner_respects_entry_lap_limit(): # 진입 랩에서 이미 2개 냈으면 출발선 코너 메시지 없음
 def test_analyze_cli_runs(tmp_path, capsys):   # 합성 npz → 종료코드 0, 출력에 "coach.brake_early"
 def test_analyze_only_out_lap(tmp_path):       # 랩 1개짜리 파일 → 종료코드 0, 메시지 없음
 ```
@@ -598,7 +619,7 @@ class Engine:
     def run(self) -> None
 ```
 
-엔진은 재생 중 차가 어떤 코너 구간에 들어가면 `Player.stop`을 부른다(코너 안 무발화의 마지막 안전장치). 소스 스트림이 끝나면 세션 상태를 모두 버린다. 엔진 흐름: 트랙 파일을 찾으면 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `LapSplitter.feed` → 완성 랩을 `Coach.on_lap` → `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
+엔진은 재생 중 차가 어떤 코너 구간에 들어가면 `Player.stop`을 부른다(코너 안 무발화의 마지막 안전장치). 소스 스트림이 끝나면 세션 상태를 모두 버린다. 엔진 흐름: 트랙 파일을 찾으면 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `Coach.feed` → 나온 메시지를 `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. 코너·zone을 정하기 전(첫 유효 랩 전)에는 엔진의 LapSplitter로 첫 유효 랩을 찾는다. `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
 
 `pitbuddy replay FILE [--lang ko] [--voices DIR]... [--fast]`: 기본은 실시간 속도로 소리 재생. `--fast`는 sleep 없이 LogPlayer로 돌려 발화 기록 표를 출력.
 
@@ -608,6 +629,7 @@ class Engine:
 def test_never_speaks_inside_corner():     # 모든 SpokenRecord의 [start_pct, end_pct]가 어떤 코너와도 겹치지 않음
 def test_at_most_two_coaching_per_lap():   # lap별 개수 ≤ 2
 def test_no_forced_stops_on_synthetic():   # 합성 세션에서 stop이 한 번도 불리지 않음(여유 규칙이 충분함)
+def test_sf_corner_session_acceptance():   # 출발선 코너가 있는 합성 세션에서도 위 세 조건 성립
 def test_speaks_about_worst_corner():      # 코너 2 실수 랩 다음 랩의 첫 발화 params.corner == 2
 def test_replay_fast_cli(tmp_path, capsys):  # 종료코드 0, 출력에 발화 표
 ```
