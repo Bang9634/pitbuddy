@@ -10,37 +10,48 @@ from dataclasses import replace
 
 from pitbuddy.telemetry.frame import Frame
 
-_NEAR_LINE = 0.1  # 출발선에서 이 거리(랩) 안에서만 어긋남으로 본다
-_WRAP = 0.5  # 연속 프레임의 위치가 이만큼 줄면 출발선을 지난 것으로 본다
+_NEAR_LINE = 0.1  # 출발선 양쪽 이 거리(랩) 안에서만 통과·어긋남으로 본다
 
 
 class LapAligner:
-    """프레임을 차례로 받아 frame.lap을 위치 감싸기에 맞춘다(스트림 하나 = 세션 하나)."""
+    """프레임을 차례로 받아 frame.lap을 위치 감싸기에 맞춘다(스트림 하나 = 세션 하나).
+
+    출발선 통과 = 직전 위치가 1 − 0.1 이상이고 지금 위치가 0.1 미만. 견인처럼 멀리서 뛴 것은
+    통과가 아니다. 위치가 NaN인 프레임은 카운터를 그대로 내고 기준 위치를 비운다.
+    """
 
     def __init__(self, max_skew_frames: int = 30) -> None:
         self._max_skew = max_skew_frames
         self._lap: int | None = None  # 마지막으로 내보낸 랩 번호
-        self._pct: float | None = None
+        self._pct: float | None = None  # 직전 유효 위치(None = 기준 없음)
         self._skew = 0  # 카운터와 다르게 고쳐 낸 연속 프레임 수
+        self._early_accepted = False  # 출발선 전에 받아들인 증가(다음 통과에서 다시 세지 않음)
 
     def align(self, frame: Frame) -> Frame:
         raw, pct = frame.lap, frame.lap_dist_pct
-        if self._lap is None or self._pct is None or pct != pct:  # 첫 프레임, NaN 위치
+        if pct != pct or self._lap is None or self._pct is None:  # NaN, 첫 프레임, 기준 없음
+            return self._emit(frame, raw, valid_pct=pct == pct)
+        crossing = self._pct >= 1.0 - _NEAR_LINE and pct < _NEAR_LINE
+        if crossing and self._early_accepted:
+            expected = self._lap
+            self._early_accepted = False
+        else:
+            expected = self._lap + 1 if crossing else self._lap
+        if raw == expected:
             return self._emit(frame, raw)
-        wrapped = self._pct - pct > _WRAP
-        expected = self._lap + 1 if wrapped else self._lap
-        out = raw
-        if self._skew < self._max_skew:
-            early = raw == expected + 1 and not wrapped and pct > 1.0 - _NEAR_LINE
-            behind = raw == expected - 1
-            late = behind and (wrapped or (pct < _NEAR_LINE and self._skew > 0))
-            if early or late:
-                out = expected
-        return self._emit(frame, out)
+        can_skew = self._skew < self._max_skew
+        if raw == expected + 1 and not crossing and pct >= 1.0 - _NEAR_LINE:
+            if can_skew:
+                return self._emit(frame, expected)  # 카운터가 일찍 바뀜
+            self._early_accepted = True  # 오래 이어지면 카운터를 믿되, 이번 통과는 이미 셌다
+            return self._emit(frame, raw)
+        if raw == expected - 1 and can_skew and (crossing or (pct < _NEAR_LINE and self._skew)):
+            return self._emit(frame, expected)  # 카운터가 늦게 바뀜
+        self._early_accepted = False
+        return self._emit(frame, raw)  # 리셋·점프·견인: 그대로
 
-    def _emit(self, frame: Frame, lap: int) -> Frame:
+    def _emit(self, frame: Frame, lap: int, *, valid_pct: bool = True) -> Frame:
         self._skew = self._skew + 1 if lap != frame.lap else 0
         self._lap = lap
-        if frame.lap_dist_pct == frame.lap_dist_pct:
-            self._pct = frame.lap_dist_pct
+        self._pct = frame.lap_dist_pct if valid_pct else None
         return frame if lap == frame.lap else replace(frame, lap=lap)

@@ -114,23 +114,32 @@ def _windows(zones: list[SpeakZone], corners: list[CornerSpan]) -> list[_Window]
 def _union(windows: list[_Window]) -> list[_Window]:
     """겹치거나 맞닿은 구간을 합친다(출발선을 넘어 이어지는 것 포함).
 
-    같은 직선을 여러 zone으로 적어도 접근 구간 하나로 센다.
+    같은 직선을 여러 zone으로 적어도 접근 구간 하나로 센다. 출발선을 넘는 구간은 [a, 1)과
+    [0, b−1)로 나눠 직선 위에서 합친 뒤, 0과 1에 닿은 조각을 다시 잇는다.
     """
-    if not windows:
+    linear: list[tuple[float, float]] = []
+    for w in windows:
+        if w.length >= 1.0 - _EPS:
+            return [_Window(0.0, 1.0)]
+        a, b = w.start, w.start + w.length
+        if b > 1.0:
+            linear += [(a, 1.0), (0.0, b - 1.0)]
+        else:
+            linear.append((a, b))
+    if not linear:
         return []
-    spans = sorted((w.start, w.start + w.length) for w in windows)
-    merged: list[list[float]] = [list(spans[0])]
-    for a, b in spans[1:]:
+    linear.sort()
+    merged: list[list[float]] = [list(linear[0])]
+    for a, b in linear[1:]:
         if a <= merged[-1][1] + _EPS:
             merged[-1][1] = max(merged[-1][1], b)
         else:
             merged.append([a, b])
-    # 마지막 조각이 출발선을 넘어 첫 조각과 맞닿으면 하나로 잇는다.
-    if len(merged) > 1 and merged[-1][1] >= merged[0][0] + 1.0 - _EPS:
-        first = merged.pop(0)
-        merged[-1][1] = max(merged[-1][1], first[1] + 1.0)
-    if any(b - a >= 1.0 - _EPS for a, b in merged):
+    if len(merged) == 1 and merged[0][0] <= _EPS and merged[0][1] >= 1.0 - _EPS:
         return [_Window(0.0, 1.0)]
+    if len(merged) > 1 and merged[0][0] <= _EPS and merged[-1][1] >= 1.0 - _EPS:
+        first = merged.pop(0)
+        merged[-1][1] = 1.0 + first[1]
     return [_Window(a % 1.0, b - a) for a, b in merged]
 
 

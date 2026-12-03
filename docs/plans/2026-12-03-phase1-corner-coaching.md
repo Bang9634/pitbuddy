@@ -671,8 +671,9 @@ class Player(Protocol):
     def stop(self, now: float) -> None     # 즉시 멈춤
     def close(self, now: float) -> None    # 소스 종료 시 재생 중단·기록 확정
 class SoundDevicePlayer:   # sounddevice 비동기 재생. 페이싱은 time.monotonic 절대 마감 기준
-class LogPlayer:           # 재생 대신 기록. busy는 at+duration 기준, stop이면 그 시각에 끝
-    log: list[SpokenRecord]
+class SilentPlayer:        # 소리 없이 시간만 흉내(--fast·테스트). busy는 at+duration 기준, stop이면 그 시각에 끝
+
+# 발화 기록은 정렬된 프레임을 모두 보는 엔진이 만든다(Player는 위치를 모른다).
 
 @dataclass(frozen=True)
 class SpokenRecord:
@@ -690,13 +691,15 @@ class Engine:
     def run(self) -> None
     @property
     def coach(self) -> Coach | None
+    @property
+    def records(self) -> list[SpokenRecord]   # 재생 시작 시 열고, 끝·중단 프레임에서 진행도를 보간해 닫는다
 ```
 
 엔진 흐름 (순서 고정):
 1. `session = source.session`을 읽는다(첫 프레임 전에 준비됨). 트랙 파일을 찾는다(`pitbuddy.track.find_track_file`). 음성 팩 폴더가 하나도 없거나 비어 있으면 **시작 오류**(무음 세션과 구분). `--voices` 생략 시 기본 탐색 경로는 `voices/<lang>`.
 2. 모든 프레임은 먼저 `LapAligner.align`(`pitbuddy.telemetry.align`)을 거친다. 이후 모든 단계는 보정된 lap을 쓴다.
 3. 트랙 파일이 없으면 엔진의 `LapSplitter`로 **첫 유효 랩**을 찾는다. 그 랩을 반환한 `feed` 호출에서 splitter는 이미 새 랩 첫 프레임을 저장했으므로, **그 splitter 객체와 첫 유효 랩을 그대로** `Coach(..., seed=, splitter=)`에 넘기고 그 프레임을 Coach에 다시 넣지 않는다. 코너·zone은 그 랩에서 `segment_corners`·`derive_speak_zones`(`session.track_length_m`)로 정해 세션 끝까지 고정. 프레임을 처음부터 쌓지 않는다.
-4. 프레임마다: `Coach.feed` → `Scheduler.submit`. 그리고 **모든 프레임에서** `Scheduler.tick(frame, busy=player.busy(t) or 현재 위치가 코너 구간)`을 부른다(큐 갱신·폐기·재지정은 코너 안에서도 일어나고, 재생 시작만 막힌다). Utterance가 나오면 `VoicePack.assemble`(세션 시작 때 모든 조각을 미리 적재) → `Player.play` → `Coach.mark_spoken(message)`.
+4. 프레임마다: `Coach.feed` → `Scheduler.submit`. 그리고 **모든 프레임에서** `Scheduler.tick(frame, busy=player.busy(t) or 현재 위치가 코너 구간)`을 부른다(큐 갱신·폐기·재지정은 코너 안에서도 일어나고, 재생 시작만 막힌다). Utterance가 나오면 `VoicePack.assemble`(세션 시작 때 모든 조각을 미리 적재) → `Player.play` → `Coach.mark_spoken(message)`(T6에서 정의. 고른 조언 중 실제로 재생된 것만 반복 억제에 센다).
 5. 재생 중 차가 코너 구간에 들어가면 `Player.stop`(마지막 안전장치, `forced_stop=True` 기록).
 6. 소스가 끝나면 `Player.close` 후 세션 상태를 모두 버린다.
 
@@ -712,7 +715,7 @@ def test_never_speaks_inside_corner():     # 모든 기록의 [start_progress, e
 def test_at_most_two_coaching_per_lap():   # start_lap별 COACHING 수 ≤ 2. 재지정된 조언과 새 조언이 같은 랩에서 경쟁하는 세션 포함
 def test_cap_setting_one():                # max_per_lap=1 → start_lap별 ≤ 1
 def test_no_forced_stops_on_synthetic():   # 정상 합성에서 forced_stop 0회
-def test_forced_stop_path():               # 직선 끝에서 급가속하는 합성(또는 프레임 누락) → forced_stop 기록, 끝 진행도가 코너 시작 이하
+def test_forced_stop_path():               # 직선 끝에서 급가속하는 합성(또는 프레임 누락) → 처음 관측된 코너 안 프레임에서 stop, forced_stop=True, 끝 진행도는 실제 중단 위치(보정하지 않음)
 def test_speaks_about_worst_corner():      # 코너 2(-15m)·코너 3(-6m) 실수 랩 다음 랩의 첫 코칭 params.corner == 2
 def test_sf_corner_session_acceptance():   # 출발선 코너가 있는 합성 세션에서도 위 조건 성립
 def test_counter_skew_session():           # 랩 카운터를 ±2프레임 어긋나게 한 세션 → 발화 기록이 어긋나지 않은 세션과 같음
@@ -721,6 +724,7 @@ def test_no_new_playback_inside_corner():  # 메모리에서 코너와 겹치는
 def test_missing_voice_pack_is_error():    # 팩 폴더가 없으면 시작 오류
 def test_tick_budget():                    # 긴 합성 랩(8분)의 랩 끝 처리 시간 측정·보고(예산 초과 시 실패)
 def test_replay_fast_cli(tmp_path, capsys):  # 종료코드 0, 출력에 발화 표
+def test_selected_but_unplayed_not_suppressed(): # 스케줄러가 재생하지 못한 조언은 다음 랩 반복 억제에 세지 않음
 ```
 
 - [ ] **Step 2~4:** 실패 확인 → 구현 → 통과

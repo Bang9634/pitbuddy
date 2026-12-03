@@ -482,3 +482,15 @@ def test_adjacent_zones_across_line_merge(templates: Templates, pack: VoicePack)
     s = make(templates, pack, zones)
     s.submit([coach()])
     assert s.tick(frame(2, 0.05), busy=False) is not None
+
+
+def test_union_merges_all_overlaps_across_line(templates: Templates, pack: VoicePack) -> None:
+    zones = [
+        SpeakZone(0.92, 0.15),
+        SpeakZone(0.01, 0.02),
+        SpeakZone(0.04, 0.20),
+        SpeakZone(0.35, 0.45),
+    ]
+    s = make(templates, pack, zones)
+    s.submit([coach()])
+    assert s.tick(frame(2, 0.005), busy=False) is not None  # 0.92–0.20 하나 + 0.35–0.45

@@ -54,3 +54,34 @@ def test_early_counter_without_wrap_is_accepted_after_limit() -> None:
     out = _aligned(base[:100] + stuck)
     assert out[100].lap == 1  # 처음엔 일찍 바뀐 것으로 본다
     assert out[-1].lap == 2  # 한도를 넘으면 카운터를 따른다
+
+
+def _f(lap: int, pct: float, t: float) -> Frame:
+    return Frame(t, lap, pct * 3000, pct, 50.0, 1.0, 0.0, 0.0, 4, 30.0, False, 3, 0)
+
+
+def _laps(points: list[tuple[int, float]]) -> list[int]:
+    aligner = LapAligner(max_skew_frames=2)
+    return [aligner.align(_f(lap, pct, i / 60)).lap for i, (lap, pct) in enumerate(points)]
+
+
+def test_tow_jump_is_not_a_lap() -> None:
+    # 0.75에서 0.05로 견인: 출발선 통과가 아니다.
+    assert _laps([(2, 0.70), (2, 0.75), (2, 0.05), (2, 0.06)]) == [2, 2, 2, 2]
+
+
+def test_nan_position_resets_baseline() -> None:
+    assert _laps([(1, 0.998), (1, 0.999), (2, float("nan")), (2, 0.001), (2, 0.002)]) == [
+        1,
+        1,
+        2,
+        2,
+        2,
+    ]
+
+
+def test_accepted_early_counter_not_counted_again_at_line() -> None:
+    points = [(1, 0.990), (2, 0.992), (2, 0.994), (2, 0.996), (2, 0.998), (2, 0.001), (2, 0.003)]
+    out = _laps(points)
+    assert out[-2:] == [2, 2]  # 이미 받아들인 증가를 출발선에서 또 세지 않는다
+    assert max(out) == 2
