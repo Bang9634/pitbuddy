@@ -24,7 +24,9 @@ THROTTLE_ON = 0.90
 class CornerMetrics:
     brake_m: float | None  # 창 [시작, 최저속 지점]에서 처음 brake >= 0.10이 된 지점
     min_speed: float  # 코너 [start, end] 안 최저 속도(m/s)
-    throttle_m: float | None  # 최저속 지점 이후 코너 끝까지 처음 throttle >= 0.90이 된 지점
+    # 최저속 지점 이후 코너 끝까지 throttle이 0.90을 아래에서 처음 넘은 지점.
+    # 최저속 지점부터 계속 0.90 이상이면(풀 스로틀 코너) None
+    throttle_m: float | None
     time_in_window: float  # 창 [시작, 코너 끝] 통과 시간(s), 경계 시각은 보간
 
 
@@ -134,28 +136,42 @@ def _onset(
     x_max: float,
     value: Callable[[Frame], float],
     threshold: float,
+    *,
+    already_on_counts: bool,
 ) -> float | None:
     """[x, x_max] 안에서 값이 처음 threshold 이상이 되는 위치. x는 샘플 i에 닿거나 i-1과 i 사이.
 
-    x에서의 보간 값이 이미 threshold 이상이면 x. 그 뒤 샘플(hi까지) 중 위치가 [x, x_max] 밖이거나
-    값이 유한하지 않은 것은 건너뛰고, 교차 위치는 직전 점과 선형 보간한다(직전 점이 없으면 그 샘플).
+    x에서의 보간 값이 이미 threshold 이상이면:
+    - already_on_counts면 x (브레이크: 창 시작에서 이미 밟는 중)
+    - 아니면 값이 threshold 아래로 내려갔다가 다시 넘는 교차만 센다
+      (스로틀: 정점부터 풀 스로틀이면 늦게 밟은 것이 아님)
+    그 뒤 샘플(hi까지) 중 위치가 [x, x_max] 밖이거나 값이 유한하지 않은 것은 건너뛰고,
+    교차 위치는 직전 점과 선형 보간한다(직전 점이 없으면 그 샘플).
     """
     v0 = _value_at(track, i, x, value)
-    if math.isfinite(v0) and v0 >= threshold:
-        return x
-    prev: tuple[float, float] | None = (x, v0) if math.isfinite(v0) else None
+    armed = True  # 아래에 있다가 넘는 교차를 기다리는 중
+    prev: tuple[float, float] | None = None
+    if math.isfinite(v0):
+        if v0 >= threshold:
+            if already_on_counts:
+                return x
+            armed = False
+        else:
+            prev = (x, v0)
     first = i + 1 if track.pos[i] == x else i
     for j in range(first, hi + 1):
         u = track.pos[j]
         v = value(track.frames[j])
         if not (x <= u <= x_max and math.isfinite(v)):
             continue
-        if v >= threshold:
+        if v < threshold:
+            armed = True
+            prev = (u, v)
+        elif armed:
             if prev is None:
                 return u
             px, pv = prev
             return px + (threshold - pv) / (v - pv) * (u - px)
-        prev = (u, v)
     return None
 
 
@@ -201,8 +217,10 @@ def measure_corner(
         return None
     i_min = min(corner_idx, key=lambda i: track.frames[i].speed)
 
-    brake = _onset(track, i0, w_start, i_min, pos[i_min], _brake, BRAKE_ON)
-    throttle = _onset(track, i_min, pos[i_min], i1, end, _throttle, THROTTLE_ON)
+    brake = _onset(track, i0, w_start, i_min, pos[i_min], _brake, BRAKE_ON, already_on_counts=True)
+    throttle = _onset(
+        track, i_min, pos[i_min], i1, end, _throttle, THROTTLE_ON, already_on_counts=False
+    )
     duration = _value_at(track, i1, end, _time) - _value_at(track, i0, w_start, _time)
     return CornerMetrics(
         brake_m=None if brake is None else brake - start,

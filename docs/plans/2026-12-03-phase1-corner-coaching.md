@@ -433,7 +433,7 @@ class Coach:
 
 코너 하나의 "발생"은 진입한 랩(entry lap)에 속한다. 평가 시점:
 - **출발선을 넘지 않는 코너**: 그 랩이 끝날 때(LapSplitter가 Lap을 낼 때) 한꺼번에 평가하고 아래 정책 1~7을 적용한다.
-- **출발선을 넘는 코너**(`end_pct < start_pct`): 다음 랩에서 그 코너 끝(`end_pct`)을 지나는 프레임에서 평가한다. samples = 진입 랩 프레임 + 다음 랩의 지금까지 프레임. 레퍼런스 발생 = 레퍼런스 랩에 진입한 발생(그 다음 랩 머리까지 저장해 둔다. 아직 없으면 평가하지 않음). 진입 랩이 유효(`valid`)하고 창이 깨끗해야 한다. 진입 랩이 새 레퍼런스가 된 경우는 후보가 아니다.
+- **출발선을 넘는 코너**(`end_pct < start_pct`, 끝이 출발선인 코너 포함)와 **끝이 0.99 이상인 코너**(랩의 마지막 샘플이 끝 전일 수 있음): 다음 랩에서 그 코너 끝을 지나는 프레임에서 `compare_occurrence` + next_head로 평가한다(끝이 0.99 이상인 코너는 보통 다음 랩 첫 프레임). 아래 "출발선 코너"는 이 둘을 함께 가리킨다. 끝을 지나기 전에 피트 프레임이 오면 그 창은 어차피 깨끗하지 않으므로 그 자리에서 정리한다(정차 동안 프레임을 쌓지 않음). 다음 랩이 끝날 때까지 끝을 못 지나면 그때 정리한다. samples = 진입 랩 프레임 + 다음 랩의 지금까지 프레임. 레퍼런스 발생 = 레퍼런스 랩에 진입한 발생(그 다음 랩 머리까지 저장해 둔다. 아직 없으면 평가하지 않음). 진입 랩이 유효(`valid`)하고 창이 깨끗해야 한다. 진입 랩이 새 레퍼런스가 된 경우는 후보가 아니다.
 - **순위는 함께 매긴다**: 트랙에 출발선을 넘는 코너가 있으면 랩 N이 끝났을 때 일반 코너 후보를 바로 내지 않고 보류했다가, 랩 N에 진입한 출발선 코너를 평가하는 순간(평가할 수 없게 된 순간 포함) 함께 정책 3~7을 적용해 한꺼번에 낸다. 그 코너를 지나기 전에는 말할 구간도 없으므로 늦어지는 것은 없다. 출발선 코너 메시지의 `target_lap = 진입 랩 + 1`(다음 진입은 그 랩 끝에서 일어난다).
 - 레퍼런스 랩 판정(가장 빠른 유효 랩)은 랩 단위 그대로다.
 
@@ -445,9 +445,11 @@ class Coach:
 4. 강도: 같은 (코너, 유형)이 최근 유효 랩 3개 중 2개 이상(이번 포함)이면 `strong`, 아니면 `light`.
 5. 반복 억제: 같은 (코너, 유형)을 직전 2개 유효 랩에서 연속으로 말했다면 이번엔 건너뛴다.
 6. `loss_s` 큰 순으로 `max_per_lap`개.
-7. params는 `TEMPLATE_PARAMS`를 따른다: `corner`, `loss_s`(round 2), `distance_m`(brake: `min(round(abs(brake_m)), MAX_BRAKE_ADVICE_M)`, throttle: `round(throttle_m)`), `speed_kmh`(`round(abs(min_speed)*3.6)`). `priority=COACHING`, `target_lap = lap.number + 1`, `corner_start_pct = span.start_pct`, `expires_at = created_at + 1.5 * lap.lap_time`(안전장치).
+7. params는 `TEMPLATE_PARAMS`를 따른다: `corner`, `loss_s`(round 2), `distance_m`(brake: `min(round(abs(brake_m)), MAX_BRAKE_ADVICE_M)`, throttle: `round(throttle_m)`), `speed_kmh`(`round(abs(min_speed)*3.6)`). `priority=COACHING`, `corner_start_pct = span.start_pct`, `expires_at = created_at + 1.5 * 진입 랩 lap_time`(안전장치). `target_lap` = 메시지를 내는 순간의 진행도(랩 + pct, 출발선 근처 랩 카운터 어긋남 보정)보다 그 코너 시작(`target + start_pct`)이 앞인 가장 가까운 랩. 보통 `진입 랩 + 1`이고, 시작이 0.0이거나 평가 시점에 이미 지난 코너는 `진입 랩 + 2`.
 
-`pitbuddy analyze <file.npz|file.ibt> [--track-dir DIR]`: 랩마다 한 줄(번호, 랩타임, valid/사유)과 유효 랩의 코너별 델타 표, 그리고 그 랩에서 선택된 메시지의 template_id와 params를 출력. `.ibt` 지원은 T11 이후 활성화(그 전엔 "ibt 미지원" 오류 코드 2).
+`throttle_m`은 최저속 지점 이후 0.90을 **아래에서 넘는** 교차만 센다. 정점부터 풀 스로틀이면 None(풀 스로틀 코너에 "늦게 밟음" 신호를 내지 않음). 브레이크는 창 시작에서 이미 밟고 있으면 창 시작.
+
+`pitbuddy analyze <file.npz|file.ibt> [--track-dir DIR] [--max-per-lap N]`: 랩마다 한 줄(번호, 랩타임, valid/사유)과 유효 랩의 코너별 델타 표, 그리고 그 랩에서 선택된 메시지의 template_id와 params를 출력. `.ibt` 지원은 T11 이후 활성화(그 전엔 "ibt 미지원" 오류 코드 2).
 
 - [ ] **Step 1: 실패하는 테스트**
 

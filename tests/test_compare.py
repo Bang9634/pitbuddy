@@ -435,3 +435,40 @@ def test_window_inside_one_sample_gap() -> None:
     assert m is not None
     assert m.min_speed == fb.speed
     assert m.time_in_window == pytest.approx(0.8 * (fb.session_time - fa.session_time), abs=1e-9)
+
+
+def test_flat_out_corner_has_no_throttle_onset() -> None:
+    # 정점에서 이미 스로틀 1.0이고 계속 유지 → 실제 교차가 없으므로 throttle_m은 None.
+    lap = middle_lap()
+    flat = tuple(
+        replace(f, throttle=1.0) if 0.50 <= f.lap_dist_pct <= 0.60 else f for f in lap.frames
+    )
+    m = measure_corner(
+        occurrence_samples(replace(lap, frames=flat), SPANS[1]), 2, SPANS[1], 0.30, L
+    )
+    assert m is not None
+    assert m.throttle_m is None
+    assert m.brake_m == pytest.approx(0, abs=SAMPLE_M)  # 브레이크는 그대로
+
+
+def test_throttle_lift_after_apex_then_reapply_is_onset() -> None:
+    # 정점에서 1.0 → 놓았다가(0.2) 다시 1.0 → 다시 밟은 교차가 시작.
+    lap = middle_lap()
+    corner = [i for i, f in enumerate(lap.frames) if 0.50 <= f.lap_dist_pct <= 0.60]
+    apex = min(corner, key=lambda i: lap.frames[i].speed)
+    apex_m = lap.frames[apex].lap_dist - 1500
+    frames = tuple(
+        replace(f, throttle=1.0)
+        if i == apex
+        else replace(f, throttle=0.2)
+        if apex < i and f.lap_dist - 1500 < apex_m + 30
+        else replace(f, throttle=1.0)
+        if apex < i and f.lap_dist_pct <= 0.60
+        else f
+        for i, f in enumerate(lap.frames)
+    )
+    m = measure_corner(
+        occurrence_samples(replace(lap, frames=frames), SPANS[1]), 2, SPANS[1], 0.30, L
+    )
+    assert m is not None
+    assert m.throttle_m == pytest.approx(apex_m + 30, abs=SAMPLE_M)
