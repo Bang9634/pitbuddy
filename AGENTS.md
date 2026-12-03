@@ -8,7 +8,8 @@ pitbuddy는 iRacing 텔레메트리를 분석해 코너별 코칭과 레이스 �
 ```sh
 uv sync                      # 의존성 설치 (Python 3.12, uv 필요)
 uv run pitbuddy --version    # 실행
-uv run pytest                # 테스트
+uv run pytest                # 테스트 (perf 마커 제외)
+uv run pytest -m perf -s     # 60Hz 틱 예산 측정 (기기에 따라 흔들려 CI·기본 실행에서 제외)
 uv run ruff check .          # 린트
 uv run ruff format .         # 포맷 (CI는 --check)
 uv run pyright               # 타입 검사 (src/는 strict)

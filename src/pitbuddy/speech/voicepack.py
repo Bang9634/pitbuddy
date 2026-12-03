@@ -96,6 +96,7 @@ class VoicePack:
         self.dirs = list(dirs)
         self._index: list[dict[str, Path]] = [self._scan(d) for d in self.dirs]
         self._cache: dict[str, Audio | None] = {}
+        self._reported: set[str] = set()  # 이미 경고한 빠진 조각(같은 경고를 되풀이하지 않음)
 
     @staticmethod
     def _scan(folder: Path) -> dict[str, Path]:
@@ -134,11 +135,35 @@ class VoicePack:
         self._cache[key] = clip
         return clip
 
+    def preload(self, pieces: list[Piece]) -> list[str]:
+        """pieces를 모두 미리 읽어 메모리에 둔다(세션 시작 때, 재생 경로에서 파일을 읽지 않게).
+
+        어느 폴더에도 없거나 읽을 수 없는 조각의 key 목록을 돌려준다(빠진 것이 있으면 경고 한 번).
+        """
+        missing = [p.key for p in pieces if self._clip(p.key) is None]
+        self._reported.update(_nfc(k) for k in missing)
+        if missing:
+            shown = ", ".join(missing[:5]) + (" …" if len(missing) > 5 else "")
+            log.warning(
+                "음성 조각 %d개가 없음(그 조각이 든 대사는 건너뜀): %s", len(missing), shown
+            )
+        return missing
+
+    def reported_missing(self, pieces: list[Piece]) -> bool:
+        """pieces 중 없는 조각이 있고, 그것들을 모두 이미 경고했는지(조용히 건너뛰어도 되는지)."""
+        missing = [_nfc(p.key) for p in pieces if self._clip(p.key) is None]
+        return bool(missing) and all(k in self._reported for k in missing)
+
     def _clips(self, pieces: list[Piece]) -> list[Audio] | None:
         clips = [self._clip(p.key) for p in pieces]
         missing = [p.key for p, c in zip(pieces, clips, strict=True) if c is None]
         if missing:
-            log.warning("음성 조각이 없어 이 대사를 건너뜀: %s", ", ".join(missing))
+            new = [k for k in missing if _nfc(k) not in self._reported]
+            if new:
+                log.warning("음성 조각이 없어 이 대사를 건너뜀: %s", ", ".join(new))
+                self._reported.update(_nfc(k) for k in new)
+            else:
+                log.debug("음성 조각이 없어 이 대사를 건너뜀(이미 알림): %s", ", ".join(missing))
             return None
         return [c for c in clips if c is not None]
 

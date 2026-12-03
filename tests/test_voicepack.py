@@ -196,6 +196,19 @@ def test_clips_are_cached(tmp_path: Path) -> None:
     assert audio.tolist() == [500] * 10
 
 
+def test_preload_reads_once_and_reports_missing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    write_wav(tmp_path / "num.삼.wav", np.full(100, 1000))
+    pack = VoicePack([tmp_path])
+    pieces = [Piece("num.삼", "삼"), Piece("num.사", "사"), Piece("num.오", "오")]
+    with caplog.at_level(logging.WARNING, logger="pitbuddy.speech.voicepack"):
+        assert pack.preload(pieces) == ["num.사", "num.오"]
+    assert len(caplog.records) == 1  # 경고는 한 번
+    (tmp_path / "num.삼.wav").unlink()  # 이미 읽어 둔 조각은 파일 없이도 조립된다
+    assert pack.duration([pieces[0]]) == pytest.approx(100 / 24000)
+
+
 def test_empty_piece_list(tmp_path: Path) -> None:
     pack = VoicePack([tmp_path])
     audio = pack.assemble([])

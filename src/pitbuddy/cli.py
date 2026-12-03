@@ -12,6 +12,7 @@ from pitbuddy import __version__
 if TYPE_CHECKING:
     from pitbuddy.analysis.compare import CornerDelta
     from pitbuddy.analysis.laps import Lap
+    from pitbuddy.engine import SpokenRecord
     from pitbuddy.geometry import CornerSpan
     from pitbuddy.messages import Message
     from pitbuddy.telemetry.frame import Frame
@@ -42,6 +43,21 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--track-dir", type=Path, help="트랙 파일(YAML)을 찾을 폴더")
     analyze.add_argument(
         "--max-per-lap", type=int, choices=[1, 2], default=2, help="랩당 메시지 수"
+    )
+
+    replay = commands.add_parser("replay", help="녹화 파일을 재생하며 코칭을 실제로 말한다")
+    replay.add_argument("file", type=Path, help=".npz 녹화 파일 (.ibt는 아직 미지원)")
+    replay.add_argument("--lang", choices=["ko", "en"], default="ko")
+    replay.add_argument(
+        "--voices",
+        type=Path,
+        action="append",
+        help="음성 팩 폴더(여러 번 지정하면 앞 폴더 우선). 생략하면 voices/<lang>",
+    )
+    replay.add_argument("--track-dir", type=Path, help="트랙 파일(YAML)을 찾을 폴더")
+    replay.add_argument("--max-per-lap", type=int, choices=[1, 2], default=2, help="랩당 코칭 수")
+    replay.add_argument(
+        "--fast", action="store_true", help="소리 없이 기다리지 않고 돌려 발화 기록 표만 출력"
     )
     return parser
 
@@ -114,10 +130,12 @@ def _corner_lines(corners: "list[CornerSpan]", source: str) -> list[str]:
 def _analyze(args: argparse.Namespace) -> int:
     import zipfile
 
-    from pitbuddy.analysis.coach import Coach
+    from pitbuddy.analysis.coach import Coach, SeedPicker
+    from pitbuddy.analysis.compare import clear_cache as clear_compare_cache
     from pitbuddy.analysis.compare import crossing_lap_time
+    from pitbuddy.analysis.corners import clear_cache as clear_corners_cache
     from pitbuddy.analysis.corners import segment_corners
-    from pitbuddy.analysis.laps import LapSplitter
+    from pitbuddy.telemetry.align import LapAligner
     from pitbuddy.telemetry.npz import NpzSource
     from pitbuddy.track import find_track_file
 
@@ -142,40 +160,49 @@ def _analyze(args: argparse.Namespace) -> int:
     )
     print("플레이어가 없으므로 고른 메시지는 모두 말한 것으로 본다(강도·반복 억제에 반영).")
     print("* = 브레이크를 창 시작 전부터 밟고 있어 거리 조언에 쓰지 않음")
-    # TODO(T10): telemetry.align.LapAligner가 들어오면 프레임을 그것으로 정렬한 뒤 넣는다.
-    splitter = LapSplitter()
+    # 랩 카운터와 위치 감싸기의 어긋남을 먼저 고친다(엔진과 같다). 트랙 길이는 견인 판정에 쓴다.
+    aligner = LapAligner(track_length_m=length)
+    picker = SeedPicker(length)  # 출발선을 정상적으로 지나 끝난 첫 유효 랩을 seed로(엔진과 같다)
+    shown = 0
     coach: Coach | None = None
     seed: Lap | None = None
     corner_note = ""
     corners: list[CornerSpan] = []
     last: Frame | None = None
-    for frame in source.frames():
+    for raw in source.frames():
+        frame = aligner.align(raw)
         last = frame
         if coach is not None:
             for m in coach.feed(frame):
                 coach.mark_spoken(m)
             continue
-        lap = splitter.feed(frame)
+        lap = picker.feed(frame)
+        for rejected in picker.rejected[shown:]:
+            note = "  (출발선을 정상적으로 지나지 않음)" if rejected.valid else ""
+            print(_lap_line(rejected, note=note))
+        shown = len(picker.rejected)
         if lap is None:
-            continue
-        if not lap.valid:
-            print(_lap_line(lap))
             continue
         seed = lap
         if track is not None:
             corners, corner_note = list(track.corners), f"트랙 파일 {track.name}"
         else:
             corners, corner_note = segment_corners(lap, length), f"랩 {lap.number}에서 자동 분할"
-        # 인계: 이 랩을 끝낸 프레임은 이미 splitter에 들어갔으므로 다음 프레임부터 Coach에 넣는다.
-        coach = Coach(corners, length, args.max_per_lap, seed=lap, splitter=splitter)
+        # 인계: 여기까지의 프레임은 이미 splitter에 들어갔으므로 다음 프레임부터 Coach에 넣는다.
+        coach = Coach(corners, length, args.max_per_lap, seed=lap, splitter=picker.splitter)
     if coach is not None:
         for m in coach.finish():  # 녹화 끝: 보류 중인 후보를 정리해 낸다
             coach.mark_spoken(m)
+    clear_compare_cache()  # 세션이 끝났다: 분석 캐시가 랩을 붙잡지 않게
+    clear_corners_cache()
 
     if coach is not None and seed is not None:
         # seed 랩타임도 출발선 통과 보간으로(다음 랩이 이어져 있으면)
         following = next((e.lap for e in coach.evaluations if e.lap.lead_in is seed.frames), None)
-        seed_time = crossing_lap_time(seed, following.frames) if following is not None else None
+        if following is not None:
+            seed_time = crossing_lap_time(seed, following.frames, length)
+        else:  # 다음 랩이 끝나기 전에 파일이 끝남: Coach가 지금까지의 다음 랩 샘플로 보간한 값
+            seed_time = coach.reference_time if coach.reference is seed else None
         print(_lap_line(seed, seed_time, "  → 레퍼런스(첫 유효 랩)"))
         print("\n".join(_corner_lines(corners, corner_note)))
         for e in coach.evaluations:
@@ -193,6 +220,94 @@ def _analyze(args: argparse.Namespace) -> int:
         print(f"랩 {last.lap}  미완성(파일 끝) — 평가하지 않음")
     if coach is None:
         print("유효 랩 없음 — 코칭 메시지 없음")
+    return 0
+
+
+def _record_lines(records: "list[SpokenRecord]") -> list[str]:
+    lines = [f"발화 {len(records)}개"]
+    if not records:
+        return lines
+    lines.append("  재생 랩  시작(s)    끝(s)  진행도(시작→끝)    평가 랩  대상 랩  중단  대사")
+    for r in records:
+        params = " ".join(
+            f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v}" for k, v in r.params.items()
+        )
+        lines.append(
+            f"  {r.start_lap:>7}  {r.start_time:7.2f}  {r.end_time:7.2f}"
+            f"  {r.start_progress:7.3f}→{r.end_progress:7.3f}"
+            f"  {r.evaluated_lap if r.evaluated_lap is not None else '—':>7}"
+            f"  {r.target_lap if r.target_lap is not None else '—':>7}"
+            f"  {'예' if r.forced_stop else '':>4}  {r.template_id} {params}"
+        )
+    return lines
+
+
+def _voice_dirs(explicit: list[Path] | None, lang: str) -> list[Path]:
+    """음성 팩 폴더: --voices로 준 폴더(앞이 우선) 다음에 기본 폴더 voices/<lang>(있으면).
+
+    조각 몇 개만 든 사용자 폴더를 줘도 나머지 조각은 기본 팩에서 찾는다.
+    """
+    default = Path("voices") / lang
+    dirs = list(explicit or [])
+    if default not in dirs and (not dirs or default.is_dir()):
+        dirs.append(default)
+    return dirs
+
+
+def _replay(args: argparse.Namespace) -> int:
+    import zipfile
+
+    from pitbuddy.engine import Engine, EngineStartError
+    from pitbuddy.speech.player import AudioDeviceError, Player, SilentPlayer, SoundDevicePlayer
+    from pitbuddy.telemetry.npz import NpzSource
+
+    path = cast(Path, args.file)
+    if path.suffix.lower() == ".ibt":
+        print("ibt 미지원(T11): .npz 파일을 쓰세요", file=sys.stderr)
+        return 2
+    lang = cast(str, args.lang)
+    voices = _voice_dirs(cast("list[Path] | None", args.voices), lang)
+    track_dir = cast("Path | None", args.track_dir)
+    dirs = ([track_dir] if track_dir is not None else []) + [_BUILTIN_TRACK_DIR]
+    fast = cast(bool, args.fast)
+    try:
+        source = NpzSource(path)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
+        print(f"{path}: 읽을 수 없음: {e}", file=sys.stderr)
+        return 1
+    player: Player
+    if fast:
+        player = SilentPlayer()
+    else:
+        try:
+            player = SoundDevicePlayer()
+        except AudioDeviceError as e:
+            print(f"{e} (--fast로 소리 없이 돌릴 수 있음)", file=sys.stderr)
+            return 1
+    engine = Engine(
+        source,
+        lang=lang,
+        pack_dirs=voices,
+        track_dirs=dirs,
+        player=player,
+        max_per_lap=cast(int, args.max_per_lap),
+        pace=not fast,
+    )
+    if not fast:
+        print("실시간 재생 중 (Ctrl+C로 중단)")
+    try:
+        engine.run()
+    except EngineStartError as e:
+        print(f"시작할 수 없음: {e}", file=sys.stderr)
+        return 1
+    except AudioDeviceError as e:
+        print(f"{e} (--fast로 소리 없이 돌릴 수 있음)", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("중단됨")
+    print("\n".join(_record_lines(engine.records)))
+    if engine.coach is None:
+        print("유효 랩 없음 — 코칭하지 않음")
     return 0
 
 
@@ -217,4 +332,6 @@ def main(argv: list[str] | None = None) -> int:
         return _voices(args)
     if args.command == "analyze":
         return _analyze(args)
+    if args.command == "replay":
+        return _replay(args)
     return 0

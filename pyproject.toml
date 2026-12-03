@@ -11,6 +11,7 @@ dependencies = [
     "numpy>=2.5.5",
     "pyyaml>=6.0.4",
     "scipy>=1.18.1",
+    "sounddevice>=0.5.6",
 ]
 
 [project.scripts]
@@ -46,4 +47,6 @@ strict = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+# perf(시간 예산) 테스트는 기기 속도에 따라 흔들리므로 기본 실행에서 빼고 `-m perf`로 따로 돌린다.
+addopts = "-ra -m 'not perf'"
+markers = ["perf: 시간 예산 측정(기본 제외, `uv run pytest -m perf`로 실행)"]

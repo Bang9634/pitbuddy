@@ -71,6 +71,7 @@ class _Entry:
     seq: int
     target_lap: int | None  # 한 번 옮기면 message.target_lap + 1
     retargeted: bool = False
+    missing_known: bool = True  # 조립 실패가 모두 이미 경고한 빠진 조각 때문인지
     # 처음 볼 때 한 번 렌더·측정한다. None = 그 변형은 조립할 수 없음.
     options: dict[Variant, _Option | None] = field(
         default_factory=lambda: dict[Variant, _Option | None]()
@@ -297,10 +298,17 @@ class Scheduler:
                 except (KeyError, ValueError) as e:
                     log.warning("대사를 만들 수 없음: %s %s (%s)", msg.template_id, variant, e)
                     entry.options[variant] = None
+                    entry.missing_known = False
                     continue
+                known = self.pack.reported_missing(pieces)  # duration 전에: 이번에 처음 알리는지
                 duration = self.pack.duration(pieces)
                 entry.options[variant] = None if duration is None else (pieces, duration)
+                if duration is not None or not known:
+                    entry.missing_known = False
         if all(v is None for v in entry.options.values()):
-            log.warning("조립할 수 없어 버림: %s", entry.message.template_id)
+            if entry.missing_known:  # 빠진 조각은 이미 경고했다(팩을 불러올 때 등)
+                log.debug("조립할 수 없어 버림: %s", entry.message.template_id)
+            else:
+                log.warning("조립할 수 없어 버림: %s", entry.message.template_id)
             return None
         return entry.options

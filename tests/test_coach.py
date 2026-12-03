@@ -474,3 +474,126 @@ def test_promoted_flag() -> None:
     coach, _ = run(synthetic_session_frames([{}, MISTAKE, {}, {}]), SPANS)
     promoted = {e.lap.number: e.promoted for e in coach.evaluations}
     assert promoted == {1: False, 2: True, 3: True}
+
+
+def crossing_time(a: Frame, b: Frame) -> float:
+    """두 샘플 사이에서 위치가 1.0(출발선)을 지나는 시각(선형 보간)."""
+    pa, pb = a.lap_dist_pct, b.lap_dist_pct + 1.0
+    return a.session_time + (1.0 - pa) / (pb - pa) * (b.session_time - a.session_time)
+
+
+def test_reset_just_before_line_is_not_a_crossing() -> None:
+    # 2·3랩은 같은 주행. 3랩 99.98% 직전에서 리셋해 1랩 5%로 돌아간다. 이 "통과"로 보간하면 3랩이
+    # 조금 짧게 재져 레퍼런스를 바꾸지만, 정상 통과가 아니므로 레퍼런스 후보가 아니다.
+    frames = synthetic_session_frames([{}, {}, {}, {}])
+    cut = next(i for i, f in enumerate(frames) if f.lap == 4)
+    cut -= sum(1 for f in frames[:cut] if f.lap == 3 and f.lap_dist_pct >= 0.9998)
+    reset = [
+        replace(f, lap=1, session_time=frames[cut - 1].session_time + (k + 1) / 60)
+        for k, f in enumerate(g for g in frames[cut:] if g.lap_dist_pct >= 0.05)
+    ]
+    assert frames[cut - 1].lap_dist_pct < 0.9998
+    coach, out = run(frames[:cut] + reset, SPANS)
+    assert out == []
+    assert coach.reference is not None and coach.reference.number == 2
+    e3 = next(e for e in coach.evaluations if e.lap.number == 3)
+    assert e3.promoted is False
+
+
+def test_teleport_across_line_is_not_a_crossing() -> None:
+    # 3랩 98.5%에서 한 틱 만에 4랩 2%로(견인·순간이동, 카운터는 +1). 보간한 끝 통과가 실제보다
+    # 이르게 잡혀 3랩이 빨라 보이지만, 한 틱에 100m 넘게 간 것은 정상 통과가 아니다.
+    frames = synthetic_session_frames([{}, {}, {}, {}, {}])
+    cut = next(i for i, f in enumerate(frames) if f.lap == 3 and f.lap_dist_pct >= 0.985)
+    jump = next(i for i, f in enumerate(frames) if f.lap == 4 and f.lap_dist_pct >= 0.02)
+    shift = frames[jump].session_time - frames[cut].session_time
+    rest = [replace(f, session_time=f.session_time - shift) for f in frames[jump:]]
+    coach, out = run(frames[:cut] + rest, SPANS)
+    assert coach.reference is not None and coach.reference.number == 2
+    e3 = next(e for e in coach.evaluations if e.lap.number == 3)
+    assert e3.promoted is False
+
+
+def test_pit_entry_while_waiting_for_line_decides_without_buffering() -> None:
+    # 카운터가 출발선 2틱 전에 바뀐 직후 피트 정차(출발선 전, 10분). 통과를 기다리는 동안
+    # 정차 프레임을 쌓지 않고 첫 피트 프레임에서 3랩을 판정한다(정상 통과가 없으므로 후보 아님).
+    frames = synthetic_session_frames([{}, {}, MISTAKE, {}])
+    cross = next(i for i in range(1, len(frames)) if frames[i].lap == 4 and frames[i - 1].lap == 3)
+    early = [replace(frames[cross - 2], lap=4), replace(frames[cross - 1], lap=4)]
+    base = early[-1]
+    stop = [
+        replace(
+            base,
+            session_time=base.session_time + (k + 1) / 60,
+            speed=0.0,
+            on_pit_road=True,
+            track_surface=1,
+        )
+        for k in range(36_000)
+    ]
+    coach = Coach(SPANS, L)
+    out: list[Message] = []
+    e3 = None
+    for i, f in enumerate([*frames[: cross - 2], *early, *stop]):
+        out += coach.feed(f)
+        e3 = e3 or next((e for e in coach.evaluations if e.lap.number == 3), None)
+        if e3 is not None and f.on_pit_road:
+            assert e3.lap_time is not None  # 첫 피트 프레임에서 판정됨
+            assert len(coach._head) <= 3  # pyright: ignore[reportPrivateUsage]
+        if i > cross + 100:
+            break
+    assert e3 is not None and e3.promoted is False
+    assert [m.template_id for m in out] == ["coach.brake_early"]
+
+
+def test_new_reference_lap_reports_late_corner_deltas() -> None:
+    # 2랩(첫 유효 랩)은 코너 1 실수로 느리고, 3랩은 정상이라 레퍼런스가 된다. 메시지는 없지만
+    # 보고용으로 3랩의 출발선 코너 델타도 4랩에서 재서 붙인다.
+    coach, out = run(synthetic_session_frames(sf_laps(1, brake_shift_m={1: -20})), SF_SPANS)
+    assert out == []
+    e3 = next(e for e in coach.evaluations if e.lap.number == 3)
+    assert e3.promoted is True and e3.messages == []
+    assert [d.corner for d in e3.deltas] == [1, 2, 3]
+    assert abs(next(d for d in e3.deltas if d.corner == 3).loss_s) < 0.005
+
+
+def test_seed_time_interpolated_when_recording_ends_in_next_lap() -> None:
+    # 엔진처럼 첫 유효 랩(2)을 seed로 넘기고, 녹화는 3랩 중간에 끝난다. finish 뒤 seed 랩타임은
+    # 출발선 통과를 보간한 값이다(마지막−첫 프레임이 아니라).
+    frames = synthetic_session_frames([{}, {}, {}])
+    frames = [f for f in frames if f.lap < 3 or f.lap_dist_pct < 0.5]
+    splitter = LapSplitter()
+    coach: Coach | None = None
+    for f in frames:
+        if coach is not None:
+            coach.feed(f)
+            continue
+        lap = splitter.feed(f)
+        if lap is not None and lap.valid:
+            coach = Coach(SPANS, L, seed=lap, splitter=splitter)
+    assert coach is not None and coach.reference_time is None
+    coach.finish()
+    i2 = next(i for i, f in enumerate(frames) if f.lap == 2)
+    i3 = next(i for i, f in enumerate(frames) if f.lap == 3)
+    expected = crossing_time(frames[i3 - 1], frames[i3]) - crossing_time(frames[i2 - 1], frames[i2])
+    assert coach.reference_time == pytest.approx(expected, abs=1e-6)
+    assert coach.reference is not None
+    assert coach.reference_time != pytest.approx(coach.reference.lap_time, abs=1e-3)
+
+
+def test_finish_right_after_handover_sets_seed_time() -> None:
+    # seed를 넘겨받은 직후(그 뒤 feed가 한 번도 없음) 스트림이 끝나도 seed 랩타임을 보간한다.
+    frames = synthetic_session_frames([{}, {}, {}])
+    splitter = LapSplitter()
+    coach: Coach | None = None
+    i3 = 0
+    for i, f in enumerate(frames):
+        lap = splitter.feed(f)
+        if lap is not None and lap.valid:
+            coach, i3 = Coach(SPANS, L, seed=lap, splitter=splitter), i
+            break
+    assert coach is not None
+    assert coach.finish() == []
+    i2 = next(i for i, f in enumerate(frames) if f.lap == 2)
+    expected = crossing_time(frames[i3 - 1], frames[i3]) - crossing_time(frames[i2 - 1], frames[i2])
+    assert coach.reference_time == pytest.approx(expected, abs=1e-6)

@@ -494,3 +494,32 @@ def test_union_merges_all_overlaps_across_line(templates: Templates, pack: Voice
     s = make(templates, pack, zones)
     s.submit([coach()])
     assert s.tick(frame(2, 0.005), busy=False) is not None  # 0.92–0.20 하나 + 0.35–0.45
+
+
+def test_missing_clips_already_reported_are_skipped_silently(
+    templates: Templates, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # 팩을 불러올 때(preload) 빠진 조각을 한 번 경고했으면, 그 조각 때문에 조립할 수 없는 메시지는
+    # 재생 중에 경고 없이 버린다.
+    pack = VoicePack([tmp_path])
+    pack.preload(templates.all_pieces())  # 여기서 한 번 경고
+    caplog.clear()
+    s = make(templates, pack)
+    s.submit([coach()])
+    with caplog.at_level(logging.WARNING):
+        assert s.tick(frame(2, 0.36), busy=False) is None
+    assert s.queued == []
+    assert caplog.records == []
+
+
+def test_unrenderable_still_warns_after_preload(
+    templates: Templates, pack: VoicePack, caplog: pytest.LogCaptureFixture
+) -> None:
+    s = make(templates, pack)
+    too_big = Message(
+        "coach.time_loss", {"corner": 3, "loss_s": 12345.0}, Priority.COACHING, "strong", 0, 1000
+    )
+    s.submit([too_big])
+    with caplog.at_level(logging.WARNING):
+        assert s.tick(frame(2, 0.36), busy=False) is None
+    assert "coach.time_loss" in caplog.text

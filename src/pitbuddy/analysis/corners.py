@@ -6,6 +6,7 @@
 
 import math
 from dataclasses import dataclass
+from operator import attrgetter
 
 import numpy as np
 from numpy.typing import NDArray
@@ -13,7 +14,6 @@ from scipy.signal import find_peaks
 
 from pitbuddy.analysis.laps import Lap
 from pitbuddy.geometry import CornerSpan, SpeakZone, pct_in_span
-from pitbuddy.telemetry.frame import Frame
 
 FloatArray = NDArray[np.float64]
 
@@ -42,25 +42,50 @@ class _Resampled:
     steering: FloatArray
 
 
-def _finite(f: Frame) -> bool:
-    return all(math.isfinite(x) for x in (f.lap_dist_pct, f.speed, f.brake, f.throttle, f.steering))
+_CHANNELS = ("lap_dist_pct", "speed", "brake", "throttle", "steering")
+_last_resample: tuple[Lap, float, "_Resampled | None"] | None = None
+
+
+def clear_cache() -> None:
+    """마지막 재표본화 결과를 버린다(세션이 끝나면 엔진·analyze가 부른다. 끝난 랩을 붙잡지 않게)."""
+    global _last_resample
+    _last_resample = None
 
 
 def _resample(lap: Lap, track_length_m: float) -> _Resampled | None:
+    """랩을 재표본화한다. 바로 전에 같은 랩·길이로 부른 결과가 있으면 그것을 쓴다
+    (segment_corners와 derive_speak_zones가 같은 랩으로 이어서 부른다)."""
+    global _last_resample
+    last = _last_resample
+    if last is not None and last[0] is lap and last[1] == track_length_m:
+        return last[2]
+    result = _compute_resample(lap, track_length_m)
+    _last_resample = (lap, track_length_m, result)
+    return result
+
+
+def _compute_resample(lap: Lap, track_length_m: float) -> _Resampled | None:
     if not math.isfinite(track_length_m):
         return None
     n = round(track_length_m / RESAMPLE_M)
-    frames = sorted((f for f in lap.frames if _finite(f)), key=lambda f: f.lap_dist_pct % 1.0)
-    if n < 3 * SMOOTH_M or len(frames) < 2:
+    frames = lap.frames
+    table = np.array(list(map(attrgetter(*_CHANNELS), frames)), dtype=np.float64)
+    table = table.reshape(len(frames), len(_CHANNELS))
+    raw = {name: table[:, i] for i, name in enumerate(("pct", *_CHANNELS[1:]))}
+    finite = np.isfinite(table).all(axis=1)
+    if n < 3 * SMOOTH_M or int(finite.sum()) < 2:
         return None
-    pct = np.array([f.lap_dist_pct % 1.0 for f in frames])
+    # 위치가 유한한 샘플만, 0..1로 접은 위치 순서로(같은 위치는 원래 순서 유지)
+    keys = raw["pct"][finite] % 1.0
+    order = np.argsort(keys, kind="stable")
+    pct = keys[order]
     grid = np.arange(n) / n
 
-    def channel(values: list[float]) -> FloatArray:
-        one = np.interp(grid, pct, np.array(values), period=1.0)
+    def channel(name: str) -> FloatArray:
+        one = np.interp(grid, pct, raw[name][finite][order], period=1.0)
         return np.tile(one, 3)
 
-    raw_speed = channel([f.speed for f in frames])
+    raw_speed = channel("speed")
     kernel = np.ones(SMOOTH_M) / SMOOTH_M
     # 세 번 이어 붙였으므로 가운데 랩의 평활은 출발선을 넘어 원형으로 계산된다.
     speed: FloatArray = np.convolve(raw_speed, kernel, mode="same")
@@ -68,9 +93,9 @@ def _resample(lap: Lap, track_length_m: float) -> _Resampled | None:
         n=n,
         speed=speed,
         raw_speed=raw_speed,
-        brake=channel([f.brake for f in frames]),
-        throttle=channel([f.throttle for f in frames]),
-        steering=channel([f.steering for f in frames]),
+        brake=channel("brake"),
+        throttle=channel("throttle"),
+        steering=channel("steering"),
     )
 
 
@@ -160,6 +185,16 @@ def segment_corners(lap: Lap, track_length_m: float) -> list[CornerSpan]:
     return [CornerSpan(i, s, e) for i, (s, e) in enumerate(spans, start=1)]
 
 
+def _in_span(pct: FloatArray, start: float, end: float) -> NDArray[np.bool_]:
+    """geometry.pct_in_span을 배열에 적용한 것(같은 규칙)."""
+    if end - start >= 1.0:
+        return np.ones(len(pct), dtype=bool)
+    p, s, e = pct % 1.0, start % 1.0, end % 1.0
+    if s <= e:
+        return (s <= p) & (p < e)
+    return (p >= s) | (p < e)
+
+
 def _clip(zone: SpeakZone, corners: list[CornerSpan]) -> SpeakZone | None:
     """격자 단위로 찾은 구간을 코너의 정확한 경계로 잘라 겹치지 않게 한다."""
     start, end = zone.start_pct, zone.end_pct
@@ -185,9 +220,9 @@ def derive_speak_zones(
     n = r.n
     lap_slice = slice(n, 2 * n)
     pct = np.arange(n) / n
-    in_corner = np.array(
-        [any(pct_in_span(float(p), c.start_pct, c.end_pct) for c in corners) for p in pct]
-    )
+    in_corner = np.zeros(n, dtype=bool)
+    for c in corners:
+        in_corner |= _in_span(pct, c.start_pct, c.end_pct)
     ok = (
         (r.throttle[lap_slice] >= FULL_THROTTLE)
         & (r.brake[lap_slice] == 0.0)

@@ -67,9 +67,19 @@ class LapSplitter:
     def __init__(self) -> None:
         self._frames: list[Frame] = []
         self._lap_incident: bool = False
+        # 랩 판정에 쓰는 사실을 프레임이 들어올 때 모은다(랩 끝에서 프레임 전체를 다시 훑지 않게).
+        self._lap_pit = False
+        self._lap_off_track = False
+        self._pct_min: float | None = None  # min()/max()와 같은 접기(NaN 비교 포함)
+        self._pct_max: float | None = None
         # 프레임 사이에서 이어지는 상태
         self._last_incidents: int | None = None
         self._prev_lap: Lap | None = None
+
+    @property
+    def current(self) -> tuple[Frame, ...]:
+        """아직 끝나지 않은 지금 랩의 프레임(피트 정차는 줄인 것)."""
+        return tuple(self._frames)
 
     def feed(self, frame: Frame) -> Lap | None:
         done: Lap | None = None
@@ -81,9 +91,19 @@ class LapSplitter:
             self._last_incidents = frame.incidents
         fs = self._frames
         if _is_parked(frame) and len(fs) >= 2 and _is_parked(fs[-1]) and _is_parked(fs[-2]):
-            fs[-1] = frame
+            fs[-1] = frame  # 정차 중: 이 랩은 어차피 "pit"이므로 위치 범위는 세지 않아도 된다
         else:
             fs.append(frame)
+            pct = frame.lap_dist_pct
+            if self._pct_min is None or self._pct_max is None:
+                self._pct_min = self._pct_max = pct
+            else:
+                if pct < self._pct_min:
+                    self._pct_min = pct
+                if pct > self._pct_max:
+                    self._pct_max = pct
+        self._lap_pit = self._lap_pit or _is_pit(frame)
+        self._lap_off_track = self._lap_off_track or frame.track_surface == OFF_TRACK_SURFACE
         return done
 
     def _finish(self) -> Lap:
@@ -103,6 +123,8 @@ class LapSplitter:
         self._prev_lap = lap
         self._frames = []
         self._lap_incident = False
+        self._lap_pit = self._lap_off_track = False
+        self._pct_min = self._pct_max = None
         return lap
 
     def _invalid_reason(
@@ -110,14 +132,14 @@ class LapSplitter:
     ) -> str | None:
         if first:
             return "first"
-        if any(_is_pit(f) for f in frames):
+        if self._lap_pit:
             return "pit"
-        if any(f.track_surface == OFF_TRACK_SURFACE for f in frames):
+        if self._lap_off_track:
             return "off_track"
         if self._lap_incident:
             return "incident"
-        pcts = [f.lap_dist_pct for f in frames]
-        if max(pcts) - min(pcts) < MIN_LAP_COVERAGE:
+        assert self._pct_min is not None and self._pct_max is not None
+        if self._pct_max - self._pct_min < MIN_LAP_COVERAGE:
             return "incomplete"
         if not continuous:
             return "lap_jump"
