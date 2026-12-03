@@ -137,6 +137,23 @@ def test_close_aborts_playing_audio(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ("abort", True) in fake.calls and ("sd.stop", True) not in fake.calls
 
 
+def test_close_closes_stream_after_natural_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 재생이 저절로 끝나 busy가 False가 된 뒤에도 close는 스트림을 닫는다(장치를 놓아 준다).
+    fake = FakeSoundDevice()
+    monkeypatch.setitem(sys.modules, "sounddevice", fake)
+    p = SoundDevicePlayer()
+    p.play(audio(0.5), utterance(0.5), at=1.0)
+    assert fake.stream is not None
+    fake.stream.active = False
+    assert not p.busy(2.0)
+    fake.calls.clear()
+    p.close(3.0)
+    assert ("close", True) in fake.calls
+    fake.calls.clear()
+    p.close(4.0)  # 두 번 닫지 않는다
+    assert fake.calls == []
+
+
 def test_play_device_error_is_translated(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "sounddevice", FakeSoundDevice(fail_play=True))
     p = SoundDevicePlayer()

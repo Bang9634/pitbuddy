@@ -130,12 +130,11 @@ def _corner_lines(corners: "list[CornerSpan]", source: str) -> list[str]:
 def _analyze(args: argparse.Namespace) -> int:
     import zipfile
 
-    from pitbuddy.analysis.coach import Coach, normal_finish
+    from pitbuddy.analysis.coach import Coach, SeedPicker
     from pitbuddy.analysis.compare import clear_cache as clear_compare_cache
     from pitbuddy.analysis.compare import crossing_lap_time
     from pitbuddy.analysis.corners import clear_cache as clear_corners_cache
     from pitbuddy.analysis.corners import segment_corners
-    from pitbuddy.analysis.laps import LapSplitter
     from pitbuddy.telemetry.align import LapAligner
     from pitbuddy.telemetry.npz import NpzSource
     from pitbuddy.track import find_track_file
@@ -163,7 +162,8 @@ def _analyze(args: argparse.Namespace) -> int:
     print("* = 브레이크를 창 시작 전부터 밟고 있어 거리 조언에 쓰지 않음")
     # 랩 카운터와 위치 감싸기의 어긋남을 먼저 고친다(엔진과 같다). 트랙 길이는 견인 판정에 쓴다.
     aligner = LapAligner(track_length_m=length)
-    splitter = LapSplitter()
+    picker = SeedPicker(length)  # 출발선을 정상적으로 지나 끝난 첫 유효 랩을 seed로(엔진과 같다)
+    shown = 0
     coach: Coach | None = None
     seed: Lap | None = None
     corner_note = ""
@@ -176,21 +176,20 @@ def _analyze(args: argparse.Namespace) -> int:
             for m in coach.feed(frame):
                 coach.mark_spoken(m)
             continue
-        lap = splitter.feed(frame)
+        lap = picker.feed(frame)
+        for rejected in picker.rejected[shown:]:
+            note = "  (출발선을 정상적으로 지나지 않음)" if rejected.valid else ""
+            print(_lap_line(rejected, note=note))
+        shown = len(picker.rejected)
         if lap is None:
-            continue
-        if not normal_finish(lap, frame, length):  # 리셋·견인으로 끊긴 랩은 seed가 아니다
-            print(
-                _lap_line(lap, note="" if not lap.valid else "  (출발선을 정상적으로 지나지 않음)")
-            )
             continue
         seed = lap
         if track is not None:
             corners, corner_note = list(track.corners), f"트랙 파일 {track.name}"
         else:
             corners, corner_note = segment_corners(lap, length), f"랩 {lap.number}에서 자동 분할"
-        # 인계: 이 랩을 끝낸 프레임은 이미 splitter에 들어갔으므로 다음 프레임부터 Coach에 넣는다.
-        coach = Coach(corners, length, args.max_per_lap, seed=lap, splitter=splitter)
+        # 인계: 여기까지의 프레임은 이미 splitter에 들어갔으므로 다음 프레임부터 Coach에 넣는다.
+        coach = Coach(corners, length, args.max_per_lap, seed=lap, splitter=picker.splitter)
     if coach is not None:
         for m in coach.finish():  # 녹화 끝: 보류 중인 후보를 정리해 낸다
             coach.mark_spoken(m)
@@ -243,6 +242,18 @@ def _record_lines(records: "list[SpokenRecord]") -> list[str]:
     return lines
 
 
+def _voice_dirs(explicit: list[Path] | None, lang: str) -> list[Path]:
+    """음성 팩 폴더: --voices로 준 폴더(앞이 우선) 다음에 기본 폴더 voices/<lang>(있으면).
+
+    조각 몇 개만 든 사용자 폴더를 줘도 나머지 조각은 기본 팩에서 찾는다.
+    """
+    default = Path("voices") / lang
+    dirs = list(explicit or [])
+    if default not in dirs and (not dirs or default.is_dir()):
+        dirs.append(default)
+    return dirs
+
+
 def _replay(args: argparse.Namespace) -> int:
     import zipfile
 
@@ -255,7 +266,7 @@ def _replay(args: argparse.Namespace) -> int:
         print("ibt 미지원(T11): .npz 파일을 쓰세요", file=sys.stderr)
         return 2
     lang = cast(str, args.lang)
-    voices = cast("list[Path] | None", args.voices) or [Path("voices") / lang]
+    voices = _voice_dirs(cast("list[Path] | None", args.voices), lang)
     track_dir = cast("Path | None", args.track_dir)
     dirs = ([track_dir] if track_dir is not None else []) + [_BUILTIN_TRACK_DIR]
     fast = cast(bool, args.fast)

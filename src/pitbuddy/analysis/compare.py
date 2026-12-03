@@ -10,7 +10,7 @@ import math
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 
@@ -500,6 +500,21 @@ def _normal_crossing(track: _Track, i: int, length: float) -> bool:
     )
 
 
+def _crossings(
+    lap: Lap, next_head: Sequence[Frame]
+) -> tuple[_Track, int, int | None, int | None] | None:
+    """lap의 시작·끝 출발선을 감싸는 샘플 인덱스(lead_in 꼬리 + lap + next_head를 펼친 것에서)."""
+    tail, head = lap.lead_in[-_CROSSING_CONTEXT:], tuple(next_head)
+    samples = tail + lap.frames + head
+    parts = ((tail, len(tail)), (lap.frames, len(lap.frames)), (head, len(head)))
+    track = _unroll(samples, 1.0, parts)
+    turn = _entry_turn(track, lap.number)
+    if turn is None:
+        return None
+    i0 = _first_at_or_after(track, float(turn))
+    return track, turn, i0, _first_at_or_after(track, float(turn + 1))
+
+
 def crossing_lap_time(
     lap: Lap, next_head: Sequence[Frame], track_length_m: float | None = None
 ) -> float | None:
@@ -511,16 +526,10 @@ def crossing_lap_time(
     (리셋·견인: 랩 카운터가 줄거나 2 이상 늘거나, 한 틱 이동이 MAX_CROSSING_SPEED_MPS보다 빠름)도
     None — 그 랩은 출발선을 정상적으로 지나지 않았다.
     """
-    tail, head = lap.lead_in[-_CROSSING_CONTEXT:], tuple(next_head)
-    samples = tail + lap.frames + head
-    track = _unroll(
-        samples, 1.0, ((tail, len(tail)), (lap.frames, len(lap.frames)), (head, len(head)))
-    )
-    turn = _entry_turn(track, lap.number)
-    if turn is None:
+    found = _crossings(lap, next_head)
+    if found is None:
         return None
-    i0 = _first_at_or_after(track, float(turn))
-    i1 = _first_at_or_after(track, float(turn + 1))
+    track, turn, i0, i1 = found
     if i0 is None or i1 is None:
         return None
     if track_length_m is not None and not (
@@ -528,6 +537,27 @@ def crossing_lap_time(
     ):
         return None
     return _value_at(track, i1, float(turn + 1), _time) - _value_at(track, i0, float(turn), _time)
+
+
+CrossingState = Literal["pending", "normal", "abnormal"]
+
+
+def crossing_state(lap: Lap, next_head: Sequence[Frame], track_length_m: float) -> CrossingState:
+    """lap이 출발선을 정상적으로 지나 끝났는지.
+
+    끝 통과를 감싸는 유효한 위치 두 개가 아직 없으면 "pending"(위치가 NaN이거나 카운터가 일찍 바뀌어
+    next_head가 아직 출발선 전). 시작 통과를 감싸지 못하거나 어느 통과든 정상 주행이 아니면
+    "abnormal".
+    """
+    found = _crossings(lap, next_head)
+    if found is None:
+        return "abnormal"
+    track, _, i0, i1 = found
+    if i0 is None or not _normal_crossing(track, i0, track_length_m):
+        return "abnormal"
+    if i1 is None:
+        return "pending"
+    return "normal" if _normal_crossing(track, i1, track_length_m) else "abnormal"
 
 
 def _lap_track(lap: Lap, unrolled: Unrolled | None) -> tuple[_Track, int | None]:

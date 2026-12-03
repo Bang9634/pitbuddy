@@ -4,8 +4,9 @@
 1. session을 읽고 트랙 파일을 찾는다. 음성 팩의 모든 조각을 미리 읽는다. 조각이 하나도 없으면
    시작 오류(EngineStartError) — 정상적인 무음 세션과 구분한다.
 2. 모든 프레임은 LapAligner(track_length_m=session.track_length_m)를 먼저 거친다.
-3. 트랙 파일이 없으면 엔진의 LapSplitter로 첫 유효 랩을 찾고, 그 랩에서 코너·말할 구간을 정한다.
-   그 splitter와 첫 유효 랩을 그대로 Coach에 넘기고(seed), 그 랩을 끝낸 프레임은 다시 넣지 않는다.
+3. 트랙 파일이 없으면 SeedPicker(자기 LapSplitter)로 출발선을 정상적으로 지나 끝난 첫 유효 랩을
+   찾고, 그 랩에서 코너·말할 구간을 정한다. 그 splitter와 첫 유효 랩을 그대로 Coach에 넘기고(seed),
+   이미 splitter에 넣은 프레임은 다시 넣지 않는다.
 4. 프레임마다: 재생 중에 코너에 들어갔으면 분석보다 먼저 멈춘다(forced_stop). 그다음
    Coach.feed → Scheduler.submit → Scheduler.tick(busy = 재생 중 또는 코너 안 또는 위치 모름).
    Utterance가 나오면 조립 → Player.play → Coach.mark_spoken.
@@ -23,7 +24,7 @@ from typing import Literal
 
 from pitbuddy.analysis import compare
 from pitbuddy.analysis import corners as corners_module
-from pitbuddy.analysis.coach import Coach, normal_finish
+from pitbuddy.analysis.coach import Coach, SeedPicker
 from pitbuddy.analysis.corners import derive_speak_zones, segment_corners
 from pitbuddy.analysis.laps import Lap, LapSplitter
 from pitbuddy.geometry import CornerSpan, SpeakZone, pct_in_span
@@ -99,7 +100,7 @@ class Engine:
         self._pack: VoicePack | None = None
         self._scheduler: Scheduler | None = None
         self._corners: list[CornerSpan] = []
-        self._splitter: LapSplitter | None = None
+        self._picker: SeedPicker | None = None
         self._open: _Open | None = None
         self._last: tuple[float, float] | None = None  # 위치가 유효한 직전 프레임 (시각, 진행도)
         self._length = 0.0
@@ -144,7 +145,7 @@ class Engine:
         self._pack = None
         self._scheduler = None
         self._corners = []
-        self._splitter = None
+        self._picker = None
         self._open = None
         self._last = None
         self._length = 0.0
@@ -164,7 +165,7 @@ class Engine:
         if track is not None:
             self._start_coaching(track.corners, track.speak_zones, seed=None, splitter=None)
         else:
-            self._splitter = LapSplitter()
+            self._picker = SeedPicker(self._length)
 
     def _load_pack(self, templates: Templates, lang: str) -> VoicePack:
         pack = VoicePack(self._pack_dirs)
@@ -199,22 +200,21 @@ class Engine:
             self._length,
             self._max_per_lap,
         )
-        self._splitter = None
+        self._picker = None
 
     def _seed(self, frame: Frame) -> None:
         """트랙 파일이 없을 때: 첫 유효 랩을 찾으면 그 랩으로 코너·구간을 정하고 Coach에 넘긴다."""
-        splitter = self._splitter
-        assert splitter is not None
-        lap = splitter.feed(frame)
-        # 출발선을 정상적으로 지나 끝난 유효 랩만(리셋·견인으로 끊긴 랩 제외)
-        if lap is None or not normal_finish(lap, frame, self._length):
+        picker = self._picker
+        assert picker is not None
+        lap = picker.feed(frame)  # 출발선을 정상적으로 지나 끝난 유효 랩만(리셋·견인 제외)
+        if lap is None:
             return
         corners = segment_corners(lap, self._length)
         if not corners:
             log.warning("랩 %d에서 코너를 찾지 못함: 코칭하지 않음", lap.number)
         zones = derive_speak_zones(lap, corners, self._length)
-        # 인계: 이 랩을 끝낸 프레임은 이미 splitter에 들어갔으므로 다음 프레임부터 Coach에 넣는다.
-        self._start_coaching(corners, zones, seed=lap, splitter=splitter)
+        # 인계: 여기까지의 프레임은 이미 splitter에 들어갔으므로 다음 프레임부터 Coach에 넣는다.
+        self._start_coaching(corners, zones, seed=lap, splitter=picker.splitter)
 
     def _step(self, frame: Frame) -> None:
         t = frame.session_time
@@ -223,17 +223,21 @@ class Engine:
         progress = frame.lap + pct if known else None
         in_corner = known and any(pct_in_span(pct, c.start_pct, c.end_pct) for c in self._corners)
 
+        # 재생 상태는 틱마다 한 번만 읽고 이 틱 안에서는 그 값을 쓴다(읽는 사이에 장치가 끝나도
+        # 기록을 닫지 않은 채 새 재생을 시작하지 않게).
+        playing = self._player.busy(t)
         # 1. 재생 상태: 끝났으면 닫고, 코너에 들어갔으면 분석보다 먼저 멈춘다(마지막 안전장치).
         if self._open is not None:
-            if not self._player.busy(t):
+            if not playing:
                 self._close_natural(t, progress)
             elif in_corner and progress is not None:
                 self._player.stop(t)
                 self._close(t, progress, forced=True)
+                playing = False
         if progress is not None:
             self._last = (t, progress)
 
-        if self._splitter is not None:
+        if self._picker is not None:
             self._seed(frame)
             return
         coach, scheduler = self._coach, self._scheduler
@@ -244,14 +248,15 @@ class Engine:
         scheduler.submit(coach.feed(frame))
 
         # 3. 모든 프레임에서 tick(큐 갱신·폐기·재지정). 재생 시작만 막는다.
-        busy = self._player.busy(t) or in_corner or not known
-        utt = scheduler.tick(frame, busy)
+        utt = scheduler.tick(frame, playing or in_corner or not known)
         if utt is None or progress is None:
             return
         assert self._pack is not None
         audio = self._pack.assemble(utt.pieces)
         if audio is None:
             return  # 조각을 미리 검사했으므로 일어나지 않아야 한다(경고 로그는 VoicePack이 남김)
+        if self._open is not None:  # 위에서 닫혔어야 한다: 기록을 잃지 않게 닫고 시작한다
+            self._close_natural(t, progress)
         self._player.play(audio, utt, t)
         coach.mark_spoken(utt.message)
         self._open = _Open(utt, self._evaluated_lap(coach, utt.message), t, progress, frame.lap)
@@ -315,7 +320,7 @@ class Engine:
         corners_module.clear_cache()
         self._open = None
         self._scheduler = None
-        self._splitter = None
+        self._picker = None
         self._pack = None
         self._templates = None
         self._last = None

@@ -723,7 +723,10 @@ class Engine:
 
 구현 메모(T10에서 정함):
 - 시작 오류는 `EngineStartError`: 음성 팩 폴더들에 그 언어의 조각이 하나도 없음(없는 폴더·빈 폴더 포함), 이 세션의 트랙 파일이 잘못됨. 일부 조각만 없으면 경고 한 번(그 조각이 든 대사만 건너뜀, Review Focus 5). 조각은 `VoicePack.preload`로 시작 때 모두 읽는다.
-- 첫 유효 랩(seed)은 출발선을 정상적으로 지나 끝난 랩만 인정한다(`coach.normal_finish`: 끝낸 프레임의 랩 번호가 `lap.number + 1`이고 `crossing_lap_time(..., track_length_m)`이 None이 아님 — 리셋·견인으로 끊긴 랩과 그 순간이동으로 시작한 랩 제외). `analyze`도 같다.
+- 첫 유효 랩(seed)은 출발선을 정상적으로 지나 끝난 랩만 인정한다(`coach.SeedPicker`: 끝낸 프레임의 랩 번호가 `lap.number + 1`이고 `compare.crossing_state`가 "normal" — 리셋·견인으로 끊긴 랩과 그 순간이동으로 시작한 랩 제외). 위치가 NaN이거나 카운터가 일찍 바뀌어 아직 판단할 수 없으면("pending") 유효한 위치 두 개가 끝 통과를 감쌀 때까지 기다린다. `analyze`도 같다.
+- 플레이어의 재생 상태(`busy`)는 틱마다 한 번만 읽고 그 틱 안에서 그 값을 쓴다. `SoundDevicePlayer`는 재생 중 여부와 스트림 소유를 따로 두어, 재생이 저절로 끝난 뒤에도 `close`가 스트림을 닫는다.
+- `replay`의 음성 팩 폴더 = `--voices`로 준 폴더(앞이 우선) + 기본 `voices/<lang>`(있으면). 조각 몇 개만 덮어쓴 폴더를 줘도 나머지는 기본 팩에서 찾는다.
+- 빠진 조각은 시작 때(preload) 한 번 요약 경고하고, 재생 중에는 그 변형을 조용히 건너뛴다(같은 경고를 되풀이하지 않음). 템플릿 렌더 실패는 계속 경고한다.
 - `SoundDevicePlayer.stop`·`close`는 남은 버퍼를 버린다(stream.abort; `sounddevice.stop()`은 버퍼를 다 재생한 뒤 멈추므로 쓰지 않는다). 장치 오류(PortAudio, 라이브러리 없음, 기본 출력 장치 없음)는 `AudioDeviceError`로 바꾸고 `replay`는 종료 코드 1과 `--fast` 안내.
 - `run`을 다시 부르면 이전 결과(`coach`·`records`)와 세션 상태를 버리고 새로 시작한다. 빈 스트림이어도 `Player.close`를 부른다(시각 0.0). 세션이 끝나면 분석 모듈 캐시(`compare.clear_cache`, `corners.clear_cache`)를 비워 끝난 랩을 붙잡지 않는다.
 - 위치가 NaN인 프레임은 재생을 시작하지 않는다(`busy`에 포함). 코너 안 판정·강제 중단은 엔진이 쓰는 코너(트랙 파일 또는 seed에서 자동 분할) 기준.
@@ -732,7 +735,7 @@ class Engine:
 
 성능: 60Hz 틱 예산(≈16.7ms) 안에서 동작해야 한다. 음성 조각은 세션 준비 단계에서 모두 적재·검증한다. 엔진을 통한 프레임 처리 시간(재생·페이싱 끔)을 재서 가장 긴 랩 경계·출발선 코너 평가 틱을 확인하고(긴 합성 랩), 예산을 넘으면 비교용 펼친 위치를 재사용하도록 compare를 최적화하거나 분석을 별도 스레드로 옮긴다(결과 메시지는 최신 위치로 다시 자격 판정). T10에서는 compare 최적화(`compare.Unrolled`: 랩을 한 번 펼쳐 모든 코너가 재사용, 프레임 묶음별 배열 재사용, 이분 탐색)로 처리했다. 시간 예산 테스트는 기기 속도에 따라 흔들리므로 `perf` 마커로 기본 실행·CI에서 빼고 `uv run pytest -m perf -s`로 돌린다. 예산(GC 시간 제외)은 실제 크기 트랙(5km·코너 20개, 7km·코너 25개)에서만 검사하고, 8분·코너 70개 랩과 GC 정지는 보고만 한다(1단계에서 받아들임. 분석 별도 스레드는 T12 후속).
 
-`pitbuddy replay FILE [--lang ko] [--voices DIR]... [--track-dir DIR] [--max-per-lap N] [--fast]`: 기본은 실시간 속도로 소리 재생(SoundDevicePlayer, pace). `--fast`는 sleep 없이 SilentPlayer로 돌린다. 두 경우 모두 끝에 발화 기록 표를 출력. `--voices` 생략 시 `voices/<lang>`. 팩이 없으면 종료 코드 1과 안내(무음 세션은 0). `--track-dir`·`--max-per-lap`은 `analyze`와 같다.
+`pitbuddy replay FILE [--lang ko] [--voices DIR]... [--track-dir DIR] [--max-per-lap N] [--fast]`: 기본은 실시간 속도로 소리 재생(SoundDevicePlayer, pace). `--fast`는 sleep 없이 SilentPlayer로 돌린다. 두 경우 모두 끝에 발화 기록 표를 출력. 음성 팩은 `--voices` 폴더들 다음에 `voices/<lang>`(있으면). 팩이 없으면 종료 코드 1과 안내(무음 세션은 0). `--track-dir`·`--max-per-lap`은 `analyze`와 같다.
 
 - [ ] **Step 1: 실패하는 수용 테스트** (합성 세션: 기준 랩 2개 → 코너별로 **서로 다른 손실**을 넣은 랩들 → 마지막에 평가를 닫고 재생까지 관찰할 정상 후속 랩 2개. 기대값은 합성 생성 조건에서 독립적으로 정한다)
 

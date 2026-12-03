@@ -557,6 +557,142 @@ def test_replay_missing_device_exits_1(
     assert "--fast" in capsys.readouterr().err
 
 
+class AudioPlayer(SilentPlayer):
+    """재생한 오디오를 모아 둔다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.played: list[np.ndarray[Any, Any]] = []
+
+    def play(self, audio: Any, utt: Any, at: float) -> None:
+        self.played.append(audio)
+        super().play(audio, utt, at)
+
+
+def override_dir(tmp_path: Path) -> Path:
+    """코너 번호 "이"(2) 조각 하나만 든 사용자 폴더. 값이 1234인 소리라 쓰였는지 알 수 있다."""
+    from pitbuddy.speech.voicepack import write_wav
+
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    write_wav(custom / "num.이.wav", np.full(2400, 1234, dtype=np.int16))
+    return custom
+
+
+def test_override_dir_with_default_pack(tmp_path: Path, pack_dir: Path) -> None:
+    player = AudioPlayer()
+    engine = Engine(
+        ListSource(synthetic_session_frames(MAIN)),
+        lang="ko",
+        pack_dirs=[override_dir(tmp_path), pack_dir],
+        track_dirs=[],
+        player=player,
+    )
+    engine.run()
+    assert [r.params["corner"] for r in engine.records] == [2, 3]  # 나머지 조각은 기본 팩에서
+    assert any(bool((a == 1234).any()) for a in player.played)  # 코너 2 조언에 덮어쓴 조각
+
+
+def test_replay_voices_fall_back_to_default_dir(
+    tmp_path: Path,
+    pack_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # --voices로 조각 하나만 덮어써도 기본 폴더 voices/<lang>의 나머지 조각을 쓴다.
+    import shutil
+
+    shutil.copytree(pack_dir, tmp_path / "voices" / "ko")
+    custom = override_dir(tmp_path)
+    path = write_session(tmp_path, MAIN)
+    monkeypatch.chdir(tmp_path)
+    assert main(["replay", str(path), "--voices", str(custom), "--fast"]) == 0
+    assert "발화 2개" in capsys.readouterr().out
+
+
+class FlipPlayer(SilentPlayer):
+    """같은 시각에 busy를 두 번째 부르면 False(첫 호출과 둘째 호출 사이에 장치가 끝난 것처럼)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.plays = 0
+        self._last_now: float | None = None
+
+    def play(self, audio: Any, utt: Any, at: float) -> None:
+        self.plays += 1
+        super().play(audio, utt, at)
+
+    def busy(self, now: float) -> bool:
+        again = now == self._last_now
+        self._last_now = now
+        return False if again else super().busy(now)
+
+
+def test_busy_sampled_once_per_tick(pack_dir: Path) -> None:
+    # 한 틱 안에서 busy를 여러 번 읽으면 기록을 닫지 않은 채 새 재생을 시작해 기록이 사라질 수 있다.
+    # 4랩 코너 1·2 실수: 5랩 시작에서 두 조언이 연달아 말할 자격을 가진다.
+    laps: list[dict[str, Any]] = [{}, {}, {}, {"brake_shift_m": {1: -12, 2: -15}}, {}, {}]
+    player = FlipPlayer()
+    engine = run_engine(synthetic_session_frames(laps), pack_dir, player=player)
+    assert player.plays == 2
+    assert len(engine.records) == player.plays
+    first, second = engine.records
+    assert second.start_time >= first.end_time  # 겹쳐 재생하지 않음
+
+
+def early_counter_with_nan(frames: list[Frame], lap: int) -> list[Frame]:
+    """lap → lap+1 카운터가 2프레임 일찍 바뀌고, 바뀌는 프레임의 위치가 NaN."""
+    out = list(frames)
+    b = next(i for i, f in enumerate(frames) if f.lap == lap + 1)
+    out[b - 2] = replace(frames[b - 2], lap=lap + 1, lap_dist_pct=float("nan"))
+    out[b - 1] = replace(frames[b - 1], lap=lap + 1)
+    return out
+
+
+def test_seed_pending_until_crossing_can_be_judged(pack_dir: Path) -> None:
+    frames = early_counter_with_nan(synthetic_session_frames([{}, {}, {}, {}]), 2)
+    engine = run_engine(frames, pack_dir)
+    assert engine.coach is not None and engine.coach.reference is not None
+    assert engine.coach.reference.number == 2
+
+
+def test_analyze_seed_pending_until_crossing_can_be_judged(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "n.npz"
+    write_npz(
+        path,
+        synthetic_session(),
+        early_counter_with_nan(synthetic_session_frames([{}, {}, {}, {}]), 2),
+    )
+    assert main(["analyze", str(path)]) == 0
+    seed_line = next(
+        line for line in capsys.readouterr().out.splitlines() if "레퍼런스(첫 유효 랩)" in line
+    )
+    assert seed_line.startswith("랩 2 ")
+
+
+def test_missing_clip_warns_once(
+    tmp_path: Path, pack_dir: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # 가벼운(light) brake_early 문장 조각 하나가 없으면 시작 때 한 번만 경고하고, 재생 중에는 조용히
+    # 그 변형을 건너뛴다(짧은 변형으로 말함).
+    import logging
+    import shutil
+
+    partial = tmp_path / "partial"
+    shutil.copytree(pack_dir, partial)
+    removed = sorted(partial.glob("tpl.coach.brake_early.light.*.wav"))
+    assert removed
+    removed[0].unlink()
+    with caplog.at_level(logging.WARNING):
+        engine = run_engine(synthetic_session_frames(MAIN), partial)
+    assert [r.params["corner"] for r in engine.records] == [2, 3]
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1, [r.getMessage() for r in warnings]
+    assert removed[0].stem in warnings[0].getMessage()
+
+
 def timed_run(
     session: SessionInfo, frames: list[Frame], pack: Path
 ) -> tuple[Engine, list[tuple[float, float, Frame]]]:

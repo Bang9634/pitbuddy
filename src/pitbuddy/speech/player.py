@@ -98,7 +98,8 @@ class SoundDevicePlayer:
             self._sd.query_devices(kind="output")
         except self._sd.PortAudioError as e:
             raise AudioDeviceError(f"기본 오디오 출력 장치를 찾을 수 없음: {e}") from e
-        self._playing = False
+        self._playing = False  # 지금 소리를 내는 중인지(busy)
+        self._owns_stream = False  # 닫지 않은 재생 스트림이 있는지(재생이 끝나도 close로 닫는다)
 
     def play(self, audio: Audio, utt: Utterance, at: float) -> None:
         try:
@@ -106,6 +107,7 @@ class SoundDevicePlayer:
         except self._sd.PortAudioError as e:
             raise AudioDeviceError(f"오디오 출력 장치에 재생할 수 없음: {e}") from e
         self._playing = True
+        self._owns_stream = True
 
     def busy(self, now: float) -> bool:
         if not self._playing:
@@ -117,9 +119,10 @@ class SoundDevicePlayer:
         return self._playing
 
     def stop(self, now: float) -> None:
-        if not self._playing:
-            return
         self._playing = False
+        if not self._owns_stream:
+            return
+        self._owns_stream = False
         try:
             stream = self._sd.get_stream()
         except RuntimeError:

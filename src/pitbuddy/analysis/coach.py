@@ -25,6 +25,7 @@ from pitbuddy.analysis.compare import (
     compare_occurrence,
     corner_end_tracker,
     crossing_lap_time,
+    crossing_state,
     lap_samples,
     line_tracker,
     occurrence_unrolled,
@@ -63,15 +64,45 @@ class LapEvaluation:
     promoted: bool = False  # 이 랩이 레퍼런스가 되었는지
 
 
-def normal_finish(lap: Lap, frame: Frame, track_length_m: float) -> bool:
-    """lap이 유효하고, 그 랩을 끝낸 프레임 frame까지 출발선을 정상적으로 지났는지(seed 판정).
+class SeedPicker:
+    """트랙 파일이 없을 때 첫 유효 랩(seed)을 고른다(엔진·analyze 공용).
 
-    리셋·견인으로 끊긴 랩(통과를 감싼 두 샘플 사이 랩 카운터가 0·+1이 아니거나 한 틱 이동이
-    너무 큼)과 통과를 감싸지 못한 랩은 아니다. 엔진과 analyze가 같은 규칙을 쓴다.
+    자기 LapSplitter에 프레임을 넣다가, 유효하고 랩 번호가 +1로 넘어간 랩이 나오면 후보로 두고 다음
+    프레임들로 출발선을 정상적으로 지났는지(compare.crossing_state) 본다. 위치가 NaN이거나 카운터가
+    일찍 바뀌어 아직 판단할 수 없으면 기다린다. 정상이면 feed가 그 랩을 돌려준다. 그때까지의
+    프레임은 모두 splitter에 들어가 있으므로 Coach(seed=, splitter=self.splitter)에는 다음
+    프레임부터 넣는다.
     """
-    if not lap.valid or frame.lap != lap.number + 1:
-        return False
-    return crossing_lap_time(lap, [frame], track_length_m) is not None
+
+    def __init__(self, track_length_m: float) -> None:
+        self.splitter = LapSplitter()
+        self.rejected: list[Lap] = []  # seed가 되지 못하고 끝난 랩(append-only, analyze 보고용)
+        self._length = track_length_m
+        self._candidate: Lap | None = None
+        self._head: list[Frame] = []
+
+    def feed(self, frame: Frame) -> Lap | None:
+        lap = self.splitter.feed(frame)
+        if lap is not None:
+            if self._candidate is not None:  # 판단하기 전에 다음 랩이 끝났다
+                self.rejected.append(self._candidate)
+            self._candidate, self._head = None, []
+            if lap.valid and frame.lap == lap.number + 1:
+                self._candidate = lap
+            else:
+                self.rejected.append(lap)
+        candidate = self._candidate
+        if candidate is None:
+            return None
+        self._head.append(frame)
+        state = crossing_state(candidate, self._head, self._length)
+        if state == "pending":
+            return None
+        self._candidate, self._head = None, []
+        if state == "normal":
+            return candidate
+        self.rejected.append(candidate)  # 리셋·견인으로 끊긴 랩
+        return None
 
 
 def _is_pit(frame: Frame) -> bool:
