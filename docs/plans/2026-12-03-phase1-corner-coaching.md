@@ -43,6 +43,7 @@ src/pitbuddy/
   messages.py            Message, Priority (계약 2)
   geometry.py            CornerSpan, SpeakZone, pct_in_span (analysis·speech 공용)
   engine.py              Engine: 소스 → 분석 → 스케줄러 → 플레이어, Clock
+  track.py               TrackFile, load_track_file, find_track_file (YAML 파일 I/O라 analysis 밖)
   telemetry/             (계약 1) 다른 pitbuddy 모듈 import 금지
     frame.py             Frame, SessionInfo
     source.py            TelemetrySource Protocol
@@ -51,8 +52,7 @@ src/pitbuddy/
     live.py              LiveSource (pyirsdk IRSDK)
   analysis/
     laps.py              Lap, LapSplitter
-    corners.py           CornerSpan, SpeakZone, segment_corners, derive_speak_zones
-    track.py             TrackFile, load_track_file, find_track_file
+    corners.py           segment_corners, derive_speak_zones
     compare.py           CornerMetrics, CornerDelta, measure_corner, compare_laps
     coach.py             Coach (메시지 선택 정책)
   speech/
@@ -273,30 +273,38 @@ def test_window_is_clean_rules():              # off_track·pit·incident 증가
 
 ### Task 4: 코너 분할, 말해도 되는 구간, 트랙 파일
 
-**Files:** Create `src/pitbuddy/analysis/{corners,track}.py`, `tests/test_corners.py`, `tests/test_track.py`
+**Files:** Create `src/pitbuddy/analysis/corners.py`, `src/pitbuddy/track.py`, `tests/test_corners.py`, `tests/test_track.py`
+
+트랙 파일 읽기는 파일 I/O이므로 `analysis/`가 아니라 `pitbuddy/track.py`에 둔다(`analysis/`는 파일을 모른다).
 
 **Interfaces:**
 - Consumes: `Lap`, `SessionInfo`, `CornerSpan`, `SpeakZone`, `pct_in_span` (T2 `geometry`)
 - Produces:
 
 ```python
-def segment_corners(lap: Lap) -> list[CornerSpan]
-def derive_speak_zones(lap: Lap, corners: list[CornerSpan]) -> list[SpeakZone]
+# analysis/corners.py — track_length_m은 SessionInfo.track_length_m(프레임에서 추정하지 않음)
+def segment_corners(lap: Lap, track_length_m: float) -> list[CornerSpan]
+def derive_speak_zones(lap: Lap, corners: list[CornerSpan], track_length_m: float) -> list[SpeakZone]
 
+# track.py
 @dataclass(frozen=True)
 class TrackFile:
     track_id: int; config: str; name: str
     corners: list[CornerSpan]; speak_zones: list[SpeakZone]
 def load_track_file(path: Path) -> TrackFile
 def find_track_file(session: SessionInfo, dirs: list[Path]) -> TrackFile | None   # track_id+config 일치
+# find_track_file: 읽고 검증한 파일은 track_id·config가 세션과 같을 때만 쓴다. 검증에 실패한 파일은 머리
+# (track_id·config 줄)로 이 트랙 파일인지 판단해 그렇다면(또는 track_id를 읽을 수 없으면) 파일 경로를 담은
+# ValueError, 다른 트랙 파일이면 건너뛴다. load_track_file 검증: 필수 키·형식, 코너 번호 1..n,
+# pct ∈ [0, 1), 길이 0 구간 없음, 코너끼리·발화 구간과 코너가 겹치지 않음(출발선 감싸기 포함).
 ```
 
-`segment_corners` 알고리즘: 속도를 1m 간격으로 재표본화하고 15m 이동평균(트랙은 원형이므로 재표본화·평활·극값·경계 탐색 모두 **출발선을 이어 붙인 원형 배열**에서 한다. 예: 배열을 세 번 이어 붙여 가운데만 쓰기) → `scipy.signal.find_peaks(-speed, prominence=8/3.6)`로 극소점. 각 극소점에서 **실제 진입·탈출 지점**으로 경계를 잡는다(속도 극대점은 탐색 한계로만 쓴다):
-- 시작 = 극소점 이전(직전 극대점까지) 마지막으로 `brake >= 0.10`이 시작된 지점. 브레이크가 없으면 속도가 직전 극대점보다 3% 떨어지기 시작한 지점.
+`segment_corners` 알고리즘: 속도를 1m 간격(`track_length_m` 기준 격자, 값이 유한하지 않은 샘플은 버림)으로 재표본화하고 15m 이동평균(트랙은 원형이므로 재표본화·평활·극값·경계 탐색 모두 **출발선을 이어 붙인 원형 배열**에서 한다. 예: 배열을 세 번 이어 붙여 가운데만 쓰기) → `scipy.signal.find_peaks(-speed, prominence=8/3.6)`로 극소점. 각 극소점에서 **실제 진입·탈출 지점**으로 경계를 잡는다(속도 극대점은 탐색 한계로만 쓴다). 극대점은 이웃 극소점 사이의 가장 높은 점이 아니라 극소점에서 앞·뒤로 **가장 가까운** 평활 속도 극대점(평평하면 극소점에 가까운 끝)이다:
+- 시작 = 극소점 이전(직전 극대점까지) 마지막으로 `brake >= 0.10`이 시작된 지점. 브레이크가 없으면 속도가 직전 극대점보다 3% 떨어지기 시작한 지점, 3%까지 떨어지지 않는 얕은 코너면 감속이 시작되는 직전 극대점.
 - 끝 = 극소점 이후 다음 속도 극대점까지 안에서 `throttle >= 0.98`이고 `|steering| < 0.05 rad`가 처음 함께 성립한 지점(풀 스로틀이어도 핸들을 꺾고 있으면 아직 코너). 그 안에 없으면 다음 속도 극대점.
 - 인접 코너가 겹치면 두 극소점의 중간에서 자른다. 번호는 lap_dist 순서대로 1부터, 출발선에 걸친 코너는 `end < start`. 극소점이 없으면 빈 리스트.
 
-`derive_speak_zones`: 코너 구간 밖에서 `throttle >= 0.98`, `brake == 0`, `|steering| < 0.05 rad`가 연속 2.0초 이상인 구간(코너 끝을 대체 규칙으로 잡았어도 핸들을 꺾는 동안은 구간이 아님). 트랙 파일이 있으면 파일 값이 우선한다(엔진에서 처리, T10).
+`derive_speak_zones`: 코너 구간 밖에서 `throttle >= 0.98`, `brake == 0`, `|steering| < 0.05 rad`가 연속 2.0초 이상인 구간(코너 끝을 대체 규칙으로 잡았어도 핸들을 꺾는 동안은 구간이 아님). 구간 경계는 격자가 아니라 코너의 정확한 경계로 잘라 코너와 겹치지 않는다. 트랙 파일이 있으면 파일 값이 우선한다(엔진에서 처리, T10).
 
 트랙 파일 YAML:
 
@@ -624,7 +632,7 @@ class Engine:
     def run(self) -> None
 ```
 
-엔진은 재생 중 차가 어떤 코너 구간에 들어가면 `Player.stop`을 부른다(코너 안 무발화의 마지막 안전장치). 소스 스트림이 끝나면 세션 상태를 모두 버린다. 엔진 흐름: 트랙 파일을 찾으면 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `Coach.feed` → 나온 메시지를 `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. 코너·zone을 정하기 전(첫 유효 랩 전)에는 엔진의 LapSplitter로 첫 유효 랩을 찾는다. 찾으면 `Coach(..., seed=첫 유효 Lap)`로 만들어 그 랩을 레퍼런스로 넣고, LapSplitter 상태(직전 랩 번호, 현재 랩 프레임)를 Coach에 넘긴다. 프레임을 처음부터 쌓아 두지 않는다(피트에 오래 있어도 메모리가 늘지 않게). **코너 안에서는 새 재생도 시작하지 않는다**: 현재 위치가 어떤 코너 구간이면 `Scheduler.tick`을 부르지 않는다(트랙 파일의 zone이 코너와 겹쳐도 안전). `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
+엔진은 재생 중 차가 어떤 코너 구간에 들어가면 `Player.stop`을 부른다(코너 안 무발화의 마지막 안전장치). 소스 스트림이 끝나면 세션 상태를 모두 버린다. 엔진 흐름: 트랙 파일을 찾으면(`pitbuddy.track.find_track_file`) 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`(`track_length_m = session.track_length_m`)로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `Coach.feed` → 나온 메시지를 `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. 코너·zone을 정하기 전(첫 유효 랩 전)에는 엔진의 LapSplitter로 첫 유효 랩을 찾는다. 찾으면 `Coach(..., seed=첫 유효 Lap)`로 만들어 그 랩을 레퍼런스로 넣고, LapSplitter 상태(직전 랩 번호, 현재 랩 프레임)를 Coach에 넘긴다. 프레임을 처음부터 쌓아 두지 않는다(피트에 오래 있어도 메모리가 늘지 않게). **코너 안에서는 새 재생도 시작하지 않는다**: 현재 위치가 어떤 코너 구간이면 `Scheduler.tick`을 부르지 않는다(트랙 파일의 zone이 코너와 겹쳐도 안전). `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
 
 `pitbuddy replay FILE [--lang ko] [--voices DIR]... [--fast]`: 기본은 실시간 속도로 소리 재생. `--fast`는 sleep 없이 LogPlayer로 돌려 발화 기록 표를 출력.
 
