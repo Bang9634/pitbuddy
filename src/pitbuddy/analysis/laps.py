@@ -10,6 +10,8 @@ PIT_SURFACES = frozenset({-1, 1, 2})
 OFF_TRACK_SURFACE = 0
 # 랩 커버리지(lap_dist_pct 최댓값 - 최솟값)가 이보다 작으면 완주하지 않은 랩.
 MIN_LAP_COVERAGE = 0.97
+# 피트에서 이 속도(m/s) 미만이면 정차로 본다.
+PARKED_SPEED = 0.5
 
 
 @dataclass(frozen=True)
@@ -26,6 +28,10 @@ class Lap:
 
 def _is_pit(frame: Frame) -> bool:
     return frame.on_pit_road or frame.track_surface in PIT_SURFACES
+
+
+def _is_parked(frame: Frame) -> bool:
+    return _is_pit(frame) and frame.speed < PARKED_SPEED
 
 
 def window_is_clean(frames: Sequence[Frame]) -> bool:
@@ -54,7 +60,8 @@ class LapSplitter:
     """프레임을 받아 랩이 끝날 때 완성된 Lap을 낸다.
 
     랩은 Frame.lap이 바뀌는 첫 프레임에서 끝난다. 스트림의 마지막 랩은 끝나는 프레임이 없으므로
-    나오지 않는다.
+    나오지 않는다. 피트 정차 중 프레임은 정차마다 첫 프레임과 가장 최근 프레임만 남긴다
+    (긴 정차가 메모리에 쌓이지 않도록. 그 랩은 어차피 "pit"으로 무효).
     """
 
     def __init__(self) -> None:
@@ -72,7 +79,11 @@ class LapSplitter:
             if self._last_incidents is not None and frame.incidents > self._last_incidents:
                 self._lap_incident = True
             self._last_incidents = frame.incidents
-        self._frames.append(frame)
+        fs = self._frames
+        if _is_parked(frame) and len(fs) >= 2 and _is_parked(fs[-1]) and _is_parked(fs[-2]):
+            fs[-1] = frame
+        else:
+            fs.append(frame)
         return done
 
     def _finish(self) -> Lap:

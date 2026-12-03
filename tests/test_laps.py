@@ -254,3 +254,52 @@ def test_window_is_clean_skips_missing_values() -> None:
 
 def test_window_is_clean_empty() -> None:
     assert window_is_clean([])
+
+
+def pit_stop_session(parked: int) -> list[Frame]:
+    """1랩 주행 → 2랩: 피트로 들어와(주행 프레임) parked 프레임 정차 후 나감 → 3·4랩 주행."""
+    base = session([{}, {}, {}, {}])
+    lap1 = [f for f in base if f.lap == 1]
+    drive2 = [replace(f, on_pit_road=True, track_surface=2) for f in base if f.lap == 2]
+    t_stop = drive2[0].session_time
+    stop = [
+        replace(drive2[0], session_time=t_stop + i / 60, speed=0.0, track_surface=1)
+        for i in range(parked)
+    ]
+    shift = parked / 60
+    rest = [replace(f, session_time=f.session_time + shift) for f in base if f.lap >= 2]
+    # 정차 뒤 2랩 주행 프레임(피트 출구), 그다음 3·4랩.
+    lap2_out = [replace(f, on_pit_road=True, track_surface=2) for f in rest if f.lap == 2]
+    return lap1 + stop + lap2_out + [f for f in rest if f.lap >= 3]
+
+
+def test_parked_pit_frames_are_compacted() -> None:
+    frames = pit_stop_session(36_000)
+    laps = split(frames)
+    pit = laps[1]
+    assert pit.number == 2 and pit.invalid_reason == "pit"
+    n_drive = sum(1 for f in frames if f.lap == 2 and f.speed >= 0.5)
+    # 정차 프레임은 첫 프레임과 마지막 프레임만 남는다.
+    assert len(pit.frames) == n_drive + 2
+    parked = [f for f in pit.frames if f.speed < 0.5]
+    lap2_parked = [f for f in frames if f.lap == 2 and f.speed < 0.5]
+    assert parked == [lap2_parked[0], lap2_parked[-1]]
+
+
+def test_lead_in_after_pit_is_compacted_lap() -> None:
+    laps = split(pit_stop_session(36_000))
+    assert laps[2].number == 3 and laps[2].lead_in == laps[1].frames
+    assert len(laps[2].lead_in) < 5_000
+
+
+def test_pit_lap_time_spans_whole_stop() -> None:
+    frames = pit_stop_session(36_000)
+    lap2 = [f for f in frames if f.lap == 2]
+    pit = split(frames)[1]
+    assert pit.lap_time == pytest.approx(lap2[-1].session_time - lap2[0].session_time)
+    assert pit.lap_time > 600.0
+
+
+def test_moving_pit_frames_are_kept() -> None:
+    frames = session([{}, {"pit": True}, {}])
+    assert split(frames)[1].frames == tuple(f for f in frames if f.lap == 2)
