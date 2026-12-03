@@ -21,7 +21,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pitbuddy.analysis.coach import Coach
+from pitbuddy.analysis import compare
+from pitbuddy.analysis import corners as corners_module
+from pitbuddy.analysis.coach import Coach, normal_finish
 from pitbuddy.analysis.corners import derive_speak_zones, segment_corners
 from pitbuddy.analysis.laps import Lap, LapSplitter
 from pitbuddy.geometry import CornerSpan, SpeakZone, pct_in_span
@@ -114,6 +116,8 @@ class Engine:
     # 실행
 
     def run(self) -> None:
+        """소스 하나(세션 하나)를 끝까지 처리한다. 다시 부르면 이전 결과를 버리고 새로 시작한다."""
+        self._reset()
         self._prepare()
         aligner = LapAligner(track_length_m=self._length)
         deadline: tuple[float, float] | None = None  # (monotonic 기준, session_time 기준)
@@ -132,6 +136,18 @@ class Engine:
                 self._step(frame)
         finally:
             self._finish(last_time)
+
+    def _reset(self) -> None:
+        self._coach = None
+        self._records = []
+        self._templates = None
+        self._pack = None
+        self._scheduler = None
+        self._corners = []
+        self._splitter = None
+        self._open = None
+        self._last = None
+        self._length = 0.0
 
     def _prepare(self) -> None:
         session = self._source.session
@@ -190,8 +206,8 @@ class Engine:
         splitter = self._splitter
         assert splitter is not None
         lap = splitter.feed(frame)
-        # 정상적으로 다음 랩으로 넘어간 유효 랩만(리셋으로 끊긴 랩은 출발선을 지나지 않았다)
-        if lap is None or not lap.valid or frame.lap != lap.number + 1:
+        # 출발선을 정상적으로 지나 끝난 유효 랩만(리셋·견인으로 끊긴 랩 제외)
+        if lap is None or not normal_finish(lap, frame, self._length):
             return
         corners = segment_corners(lap, self._length)
         if not corners:
@@ -286,16 +302,17 @@ class Engine:
         """소스가 끝났다: 남은 평가를 정리하고 재생을 멈춘다. 세션 상태를 버린다."""
         if self._coach is not None:
             self._coach.finish()  # 평가 기록을 마무리한다(낼 곳이 없으므로 메시지는 버림)
-        if last_time is not None:
-            if self._open is not None:
-                if self._player.busy(last_time):
-                    # 소스가 재생 도중 끝남: 마지막 프레임에서 끊긴 것으로 기록(코너 중단이 아님)
-                    last = self._last
-                    end_progress = last[1] if last is not None else self._open.start_progress
-                    self._close(last_time, end_progress, forced=False)
-                else:
-                    self._close_natural(last_time, None)
-            self._player.close(last_time)
+        if last_time is not None and self._open is not None:
+            if self._player.busy(last_time):
+                # 소스가 재생 도중 끝남: 마지막 프레임에서 끊긴 것으로 기록(코너 중단이 아님)
+                last = self._last
+                end_progress = last[1] if last is not None else self._open.start_progress
+                self._close(last_time, end_progress, forced=False)
+            else:
+                self._close_natural(last_time, None)
+        self._player.close(last_time if last_time is not None else 0.0)
+        compare.clear_cache()
+        corners_module.clear_cache()
         self._open = None
         self._scheduler = None
         self._splitter = None

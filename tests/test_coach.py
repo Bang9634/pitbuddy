@@ -579,3 +579,21 @@ def test_seed_time_interpolated_when_recording_ends_in_next_lap() -> None:
     assert coach.reference_time == pytest.approx(expected, abs=1e-6)
     assert coach.reference is not None
     assert coach.reference_time != pytest.approx(coach.reference.lap_time, abs=1e-3)
+
+
+def test_finish_right_after_handover_sets_seed_time() -> None:
+    # seed를 넘겨받은 직후(그 뒤 feed가 한 번도 없음) 스트림이 끝나도 seed 랩타임을 보간한다.
+    frames = synthetic_session_frames([{}, {}, {}])
+    splitter = LapSplitter()
+    coach: Coach | None = None
+    i3 = 0
+    for i, f in enumerate(frames):
+        lap = splitter.feed(f)
+        if lap is not None and lap.valid:
+            coach, i3 = Coach(SPANS, L, seed=lap, splitter=splitter), i
+            break
+    assert coach is not None
+    assert coach.finish() == []
+    i2 = next(i for i, f in enumerate(frames) if f.lap == 2)
+    expected = crossing_time(frames[i3 - 1], frames[i3]) - crossing_time(frames[i2 - 1], frames[i2])
+    assert coach.reference_time == pytest.approx(expected, abs=1e-6)

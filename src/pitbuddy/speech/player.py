@@ -54,36 +54,57 @@ class SilentPlayer:
             self._end = min(self._end, now)
 
     def close(self, now: float) -> None:
-        self.stop(now)
+        self._end = None  # 정리: 다음 세션에서 이전 재생이 남아 있지 않게
+
+
+class AudioDeviceError(RuntimeError):
+    """오디오 출력 장치를 열거나 쓸 수 없음(PortAudio 오류, 라이브러리 없음 등)."""
 
 
 class _Stream(Protocol):
     @property
     def active(self) -> bool: ...
 
+    def abort(self, ignore_errors: bool = True) -> None: ...
+    def close(self, ignore_errors: bool = True) -> None: ...
+
 
 class _SoundDevice(Protocol):
     """sounddevice 모듈에서 쓰는 부분(타입 정보가 없는 라이브러리라 여기서 모양을 정한다)."""
 
+    PortAudioError: type[Exception]
+
+    def query_devices(self, device: Any = None, kind: str | None = None) -> Any: ...
     def play(self, data: Any, samplerate: int) -> None: ...
-    def stop(self) -> None: ...
     def get_stream(self) -> _Stream: ...
 
 
 class SoundDevicePlayer:
     """sounddevice로 기본 출력 장치에 비동기 재생한다.
 
-    sounddevice(PortAudio)는 이 클래스를 만들 때 불러온다. 그래서 오디오 장치가 없는 환경(CI)에서도
-    pitbuddy의 다른 부분은 그대로 쓸 수 있다. busy는 장치 스트림이 실제로 출력 중인지를 따른다.
+    sounddevice(PortAudio)는 이 클래스를 만들 때 불러오고 기본 출력 장치를 확인한다. 그래서 오디오
+    장치가 없는 환경(CI)에서도 pitbuddy의 다른 부분은 그대로 쓸 수 있다. busy는 장치 스트림이 실제로
+    출력 중인지를 따른다. stop·close는 남은 버퍼를 기다리지 않고 버린다(abort: 코너 안에서 소리가
+    이어지지 않게. sounddevice.stop()은 버퍼를 다 재생한 뒤 멈춘다). 장치 오류는 AudioDeviceError.
     재생 속도 맞추기(페이싱)는 엔진이 time.monotonic 절대 마감으로 한다.
     """
 
     def __init__(self) -> None:
-        self._sd = cast(_SoundDevice, importlib.import_module("sounddevice"))
+        try:
+            self._sd = cast(_SoundDevice, importlib.import_module("sounddevice"))
+        except (ImportError, OSError) as e:  # PortAudio 라이브러리 없음 등
+            raise AudioDeviceError(f"오디오 라이브러리를 불러올 수 없음: {e}") from e
+        try:
+            self._sd.query_devices(kind="output")
+        except self._sd.PortAudioError as e:
+            raise AudioDeviceError(f"기본 오디오 출력 장치를 찾을 수 없음: {e}") from e
         self._playing = False
 
     def play(self, audio: Audio, utt: Utterance, at: float) -> None:
-        self._sd.play(audio, SAMPLE_RATE)
+        try:
+            self._sd.play(audio, SAMPLE_RATE)
+        except self._sd.PortAudioError as e:
+            raise AudioDeviceError(f"오디오 출력 장치에 재생할 수 없음: {e}") from e
         self._playing = True
 
     def busy(self, now: float) -> bool:
@@ -96,8 +117,15 @@ class SoundDevicePlayer:
         return self._playing
 
     def stop(self, now: float) -> None:
-        self._sd.stop()
+        if not self._playing:
+            return
         self._playing = False
+        try:
+            stream = self._sd.get_stream()
+        except RuntimeError:
+            return
+        stream.abort(ignore_errors=True)  # 남은 버퍼를 즉시 버린다
+        stream.close(ignore_errors=True)
 
     def close(self, now: float) -> None:
         self.stop(now)

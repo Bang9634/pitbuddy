@@ -46,6 +46,12 @@ _CHANNELS = ("lap_dist_pct", "speed", "brake", "throttle", "steering")
 _last_resample: tuple[Lap, float, "_Resampled | None"] | None = None
 
 
+def clear_cache() -> None:
+    """마지막 재표본화 결과를 버린다(세션이 끝나면 엔진·analyze가 부른다. 끝난 랩을 붙잡지 않게)."""
+    global _last_resample
+    _last_resample = None
+
+
 def _resample(lap: Lap, track_length_m: float) -> _Resampled | None:
     """랩을 재표본화한다. 바로 전에 같은 랩·길이로 부른 결과가 있으면 그것을 쓴다
     (segment_corners와 derive_speak_zones가 같은 랩으로 이어서 부른다)."""

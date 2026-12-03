@@ -130,8 +130,10 @@ def _corner_lines(corners: "list[CornerSpan]", source: str) -> list[str]:
 def _analyze(args: argparse.Namespace) -> int:
     import zipfile
 
-    from pitbuddy.analysis.coach import Coach
+    from pitbuddy.analysis.coach import Coach, normal_finish
+    from pitbuddy.analysis.compare import clear_cache as clear_compare_cache
     from pitbuddy.analysis.compare import crossing_lap_time
+    from pitbuddy.analysis.corners import clear_cache as clear_corners_cache
     from pitbuddy.analysis.corners import segment_corners
     from pitbuddy.analysis.laps import LapSplitter
     from pitbuddy.telemetry.align import LapAligner
@@ -177,7 +179,7 @@ def _analyze(args: argparse.Namespace) -> int:
         lap = splitter.feed(frame)
         if lap is None:
             continue
-        if not lap.valid or frame.lap != lap.number + 1:  # 리셋으로 끊긴 랩은 seed가 아니다
+        if not normal_finish(lap, frame, length):  # 리셋·견인으로 끊긴 랩은 seed가 아니다
             print(
                 _lap_line(lap, note="" if not lap.valid else "  (출발선을 정상적으로 지나지 않음)")
             )
@@ -192,6 +194,8 @@ def _analyze(args: argparse.Namespace) -> int:
     if coach is not None:
         for m in coach.finish():  # 녹화 끝: 보류 중인 후보를 정리해 낸다
             coach.mark_spoken(m)
+    clear_compare_cache()  # 세션이 끝났다: 분석 캐시가 랩을 붙잡지 않게
+    clear_corners_cache()
 
     if coach is not None and seed is not None:
         # seed 랩타임도 출발선 통과 보간으로(다음 랩이 이어져 있으면)
@@ -243,7 +247,7 @@ def _replay(args: argparse.Namespace) -> int:
     import zipfile
 
     from pitbuddy.engine import Engine, EngineStartError
-    from pitbuddy.speech.player import Player, SilentPlayer, SoundDevicePlayer
+    from pitbuddy.speech.player import AudioDeviceError, Player, SilentPlayer, SoundDevicePlayer
     from pitbuddy.telemetry.npz import NpzSource
 
     path = cast(Path, args.file)
@@ -266,10 +270,8 @@ def _replay(args: argparse.Namespace) -> int:
     else:
         try:
             player = SoundDevicePlayer()
-        except (ImportError, OSError) as e:
-            print(
-                f"오디오 장치를 열 수 없음: {e} (--fast로 소리 없이 돌릴 수 있음)", file=sys.stderr
-            )
+        except AudioDeviceError as e:
+            print(f"{e} (--fast로 소리 없이 돌릴 수 있음)", file=sys.stderr)
             return 1
     engine = Engine(
         source,
@@ -286,6 +288,9 @@ def _replay(args: argparse.Namespace) -> int:
         engine.run()
     except EngineStartError as e:
         print(f"시작할 수 없음: {e}", file=sys.stderr)
+        return 1
+    except AudioDeviceError as e:
+        print(f"{e} (--fast로 소리 없이 돌릴 수 있음)", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("중단됨")

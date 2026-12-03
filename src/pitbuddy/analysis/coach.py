@@ -63,6 +63,17 @@ class LapEvaluation:
     promoted: bool = False  # 이 랩이 레퍼런스가 되었는지
 
 
+def normal_finish(lap: Lap, frame: Frame, track_length_m: float) -> bool:
+    """lap이 유효하고, 그 랩을 끝낸 프레임 frame까지 출발선을 정상적으로 지났는지(seed 판정).
+
+    리셋·견인으로 끊긴 랩(통과를 감싼 두 샘플 사이 랩 카운터가 0·+1이 아니거나 한 틱 이동이
+    너무 큼)과 통과를 감싸지 못한 랩은 아니다. 엔진과 analyze가 같은 규칙을 쓴다.
+    """
+    if not lap.valid or frame.lap != lap.number + 1:
+        return False
+    return crossing_lap_time(lap, [frame], track_length_m) is not None
+
+
 def _is_pit(frame: Frame) -> bool:
     return frame.on_pit_road or frame.track_surface in PIT_SURFACES
 
@@ -225,11 +236,11 @@ class Coach:
     def finish(self) -> list[Message]:
         """스트림이 끝났다. 끝나지 않은 늦게 끝나는 코너는 잴 수 없는 것으로 보고, 보류 중인 후보를
         정리해 낸다. 랩타임 판정을 기다리던 랩은 가진 샘플로(없으면 마지막−첫 프레임) 판정한다."""
-        if self._last is None:
-            return []
-        frame, progress = self._last
-        out = self._settle(self._head, frame, progress)
-        self._head = []
+        out: list[Message] = []
+        if self._last is not None:
+            frame, progress = self._last
+            out = self._settle(self._head, frame, progress)
+            self._head = []
         ref = self._reference
         current = self._splitter.current
         # seed 다음 랩이 끝나기 전에 녹화가 끝남: 지금까지의 다음 랩 프레임으로 끝 통과를 보간

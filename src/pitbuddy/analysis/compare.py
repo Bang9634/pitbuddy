@@ -126,6 +126,11 @@ def _read_columns(frames: Sequence[Frame]) -> tuple[_Floats, _Ints]:
     return pct, lap
 
 
+def clear_cache() -> None:
+    """프레임 묶음별 배열 캐시를 비운다(세션 끝에 엔진·analyze가 부른다. 끝난 랩을 붙잡지 않게)."""
+    _COLUMNS.clear()
+
+
 def _columns(frames: Sequence[Frame]) -> tuple[_Floats, _Ints]:
     if not isinstance(frames, tuple) or len(frames) < _CACHE_MIN:
         return _read_columns(frames)

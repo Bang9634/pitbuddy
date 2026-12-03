@@ -269,3 +269,24 @@ def long_track_session(laps: int = 4) -> tuple[SessionInfo, list[Frame]]:
         car_name="Test Car",
     )
     return session, synthetic_session_frames(plan, LONG_TRACK_M)
+
+
+def realistic_session(
+    track_length_m: float, n_corners: int, laps: int = 5
+) -> tuple[SessionInfo, list[Frame]]:
+    """성능 측정용 실제 크기 트랙: 코너를 고르게 둔다. 3·4랩에서 몇 코너를 일찍 밟는다."""
+    corners = [
+        SyntheticCorner(i / n_corners + 0.005, i / n_corners + 0.02, 90 + 10 * (i % 7))
+        for i in range(n_corners)
+    ]
+    plan: list[dict[str, Any]] = [{"corners": corners} for _ in range(laps)]
+    for k in (2, 3):
+        plan[k] = {"corners": corners, "brake_shift_m": {2: -12, 7: -8}}
+    session = SessionInfo(
+        track_id=999997,
+        track_name="Synthetic Realistic",
+        track_config="",
+        track_length_m=track_length_m,
+        car_name="Test Car",
+    )
+    return session, synthetic_session_frames(plan, track_length_m)

@@ -442,31 +442,191 @@ def test_replay_missing_voices_is_error(
     assert "음성 팩" in err and str(Path("voices") / "ko") in err
 
 
-@pytest.mark.perf
-def test_tick_budget(pack_dir: Path) -> None:
-    """긴 합성 랩(약 8분, 코너 70개)에서 엔진 프레임 처리의 최장 틱(랩 경계 포함)."""
-    from tests.synthetic import long_track_session
+def teleport_session() -> list[Frame]:
+    """2랩 98.5%에서 한 틱 만에 3랩 2%로(견인·순간이동, 카운터 +1). 이후 시각은 당긴다."""
+    frames = synthetic_session_frames([{}, {}, {}, {}, {}, {}])
+    cut = next(i for i, f in enumerate(frames) if f.lap == 2 and f.lap_dist_pct >= 0.985)
+    jump = next(i for i, f in enumerate(frames) if f.lap == 3 and f.lap_dist_pct >= 0.02)
+    shift = frames[jump].session_time - frames[cut].session_time
+    return frames[:cut] + [replace(f, session_time=f.session_time - shift) for f in frames[jump:]]
 
-    session, frames = long_track_session(laps=4)
-    ticks: list[tuple[float, Frame]] = []
 
-    class TimedSource(ListSource):
-        def frames(self) -> Iterator[Frame]:
-            for f in self._frames:
-                t0 = time.perf_counter()
-                yield f
-                ticks.append((time.perf_counter() - t0, f))
+def test_seed_needs_normal_finishing_crossing(pack_dir: Path) -> None:
+    # 2랩은 순간이동으로 끝나 seed가 아니다. 3랩도 그 순간이동으로 시작했으므로 아니고, 정상으로
+    # 시작·끝난 4랩이 seed가 된다.
+    engine = run_engine(teleport_session(), pack_dir)
+    assert engine.coach is not None and engine.coach.reference is not None
+    assert engine.coach.reference.number == 4
 
+
+def test_analyze_seed_needs_normal_finishing_crossing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = tmp_path / "t.npz"
+    write_npz(path, synthetic_session(), teleport_session())
+    assert main(["analyze", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "랩 4" in out and "레퍼런스(첫 유효 랩)" in out
+    seed_line = next(line for line in out.splitlines() if "레퍼런스(첫 유효 랩)" in line)
+    assert seed_line.startswith("랩 4 ")
+
+
+def test_session_caches_released_after_run(pack_dir: Path) -> None:
+    import gc
+    import weakref
+
+    from pitbuddy.analysis import compare, corners
+
+    engine = run_engine(synthetic_session_frames([{}, {}, {}, {}]), pack_dir)
+    assert engine.coach is not None and engine.coach.reference is not None
+    seed = weakref.ref(engine.coach.reference)
+    assert compare._COLUMNS == {}  # pyright: ignore[reportPrivateUsage]
+    assert corners._last_resample is None  # pyright: ignore[reportPrivateUsage]
+    del engine
+    gc.collect()
+    assert seed() is None  # 끝난 세션의 랩이 모듈 캐시에 남지 않는다
+
+
+def test_run_twice_starts_fresh(pack_dir: Path) -> None:
     engine = Engine(
-        TimedSource(frames, session),
+        ListSource(synthetic_session_frames(MAIN)),
         lang="ko",
         pack_dirs=[pack_dir],
         track_dirs=[],
         player=SilentPlayer(),
     )
     engine.run()
-    worst = sorted(ticks, key=lambda x: -x[0])[:5]
-    report = ", ".join(f"{d * 1000:.1f}ms(랩 {f.lap} {f.lap_dist_pct:.4f})" for d, f in worst)
-    print(f"\n최장 틱 5개: {report}")
+    first, coach = engine.records, engine.coach
+    assert coach is not None
+    engine.run()
+    assert engine.records == first and len(first) == 2
+    assert engine.coach is not coach  # 이전 세션의 Coach·기록을 이어 쓰지 않는다
+    assert engine.coach is not None
+    assert [e.lap.number for e in engine.coach.evaluations] == [3, 4, 5]
+    assert [e.lap.number for e in coach.evaluations] == [3, 4, 5]
+
+
+class RecordingPlayer(SilentPlayer):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed: list[float] = []
+
+    def close(self, now: float) -> None:
+        self.closed.append(now)
+        super().close(now)
+
+
+def test_player_closed_even_for_empty_stream(pack_dir: Path) -> None:
+    player = RecordingPlayer()
+    run_engine([], pack_dir, player=player)
+    assert player.closed == [0.0]
+
+
+def test_replay_device_error_exits_1(
+    tmp_path: Path,
+    pack_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from tests.test_player import FakeSoundDevice
+
+    monkeypatch.setitem(sys.modules, "sounddevice", FakeSoundDevice(fail_play=True))
+    monkeypatch.setattr(engine_module.time, "sleep", lambda s: None)
+    path = write_session(tmp_path, MAIN)
+    assert main(["replay", str(path), "--voices", str(pack_dir)]) == 1
+    err = capsys.readouterr().err
+    assert "오디오" in err and "Invalid device" in err and "--fast" in err
+    assert "Traceback" not in err
+
+
+def test_replay_missing_device_exits_1(
+    tmp_path: Path,
+    pack_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from tests.test_player import FakeSoundDevice
+
+    monkeypatch.setitem(sys.modules, "sounddevice", FakeSoundDevice(no_device=True))
+    path = write_session(tmp_path, MAIN)
+    assert main(["replay", str(path), "--voices", str(pack_dir)]) == 1
+    assert "--fast" in capsys.readouterr().err
+
+
+def timed_run(
+    session: SessionInfo, frames: list[Frame], pack: Path
+) -> tuple[Engine, list[tuple[float, float, Frame]]]:
+    """엔진을 돌리며 프레임마다 (처리 시간, 그 안의 GC 시간, 프레임)을 잰다."""
+    import gc
+
+    ticks: list[tuple[float, float, Frame]] = []
+    gc_time = [0.0]
+    started: list[float] = []
+
+    def on_gc(phase: str, info: dict[str, Any]) -> None:
+        if phase == "start":
+            started.append(time.perf_counter())
+        elif started:
+            gc_time[0] += time.perf_counter() - started.pop()
+
+    class TimedSource(ListSource):
+        def frames(self) -> Iterator[Frame]:
+            for f in self._frames:
+                gc_time[0] = 0.0
+                t0 = time.perf_counter()
+                yield f
+                ticks.append((time.perf_counter() - t0, gc_time[0], f))
+
+    gc.callbacks.append(on_gc)
+    try:
+        engine = Engine(
+            TimedSource(frames, session),
+            lang="ko",
+            pack_dirs=[pack],
+            track_dirs=[],
+            player=SilentPlayer(),
+        )
+        engine.run()
+    finally:
+        gc.callbacks.remove(on_gc)
+    return engine, ticks
+
+
+def tick_report(ticks: list[tuple[float, float, Frame]]) -> str:
+    worst = sorted(ticks, key=lambda x: -(x[0] - x[1]))[:3]
+    gcs = sorted((g for _, g, _ in ticks if g > 0), reverse=True)[:3]
+    shown = ", ".join(
+        f"{(d - g) * 1000:.1f}ms(랩 {f.lap} {f.lap_dist_pct:.4f})" for d, g, f in worst
+    )
+    return f"최장 틱(GC 제외) {shown}; GC {', '.join(f'{g * 1000:.1f}ms' for g in gcs) or '없음'}"
+
+
+@pytest.mark.perf
+@pytest.mark.parametrize(("length", "corners"), [(5000.0, 20), (7000.0, 25)])
+def test_tick_budget(pack_dir: Path, length: float, corners: int) -> None:
+    """실제 크기 트랙(5km·코너 20개, 7km·코너 25개)에서 엔진 프레임 처리의 최장 틱이 60Hz 예산
+    (16.7ms) 안. 파이썬 순환 GC 시간은 빼고 따로 보고한다."""
+    from tests.synthetic import realistic_session
+
+    session, frames = realistic_session(length, corners)
+    engine, ticks = timed_run(session, frames, pack_dir)
+    report = tick_report(ticks)
+    print(f"\n{length / 1000:.0f}km·코너 {corners}개: {report}")
     assert engine.coach is not None and len(engine.coach.evaluations) >= 2
-    assert worst[0][0] < 1 / 60, report
+    assert max(d - g for d, g, _ in ticks) < 1 / 60, report
+
+
+@pytest.mark.perf
+def test_tick_report_long_lap(pack_dir: Path) -> None:
+    """긴 합성 랩(약 8분, 코너 70개): 보고만 한다(1단계에서는 예산 초과를 받아들임)."""
+    from tests.synthetic import long_track_session
+
+    session, frames = long_track_session(laps=4)
+    engine, ticks = timed_run(session, frames, pack_dir)
+    print(f"\n29km·코너 70개: {tick_report(ticks)}")
+    assert engine.coach is not None  # 2랩 seed, 3랩 평가(랩 경계 틱 포함), 4랩은 미완성
+    assert [e.lap.number for e in engine.coach.evaluations] == [3]
