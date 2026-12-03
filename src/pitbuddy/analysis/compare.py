@@ -24,8 +24,12 @@ THROTTLE_ON = 0.90
 class CornerMetrics:
     brake_m: float | None  # 창 [시작, 최저속 지점]에서 처음 brake >= 0.10이 된 지점
     min_speed: float  # 코너 [start, end] 안 최저 속도(m/s)
-    throttle_m: float | None  # 최저속 지점 이후 코너 끝까지 처음 throttle >= 0.90이 된 지점
+    # 최저속 지점 이후 코너 끝까지 throttle이 0.90을 아래에서 처음 넘은 지점.
+    # 최저속 지점부터 계속 0.90 이상이면(풀 스로틀 코너) None
+    throttle_m: float | None
     time_in_window: float  # 창 [시작, 코너 끝] 통과 시간(s), 경계 시각은 보간
+    # 창 시작에서 이미 brake >= 0.10이라 brake_m이 창 시작으로 잘렸는지(실제 시작은 창 앞)
+    brake_at_window_start: bool = False
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,31 @@ class CornerDelta:
     min_speed: float  # lap - ref (m/s)
     throttle_m: float | None  # lap - ref. 양수 = 늦게 밟음
     loss_s: float  # lap - ref. 양수 = 잃음
+    # 어느 한쪽의 브레이크 시작이 창 시작으로 잘렸으면 True(brake_m을 거리 조언에 쓰지 말 것)
+    brake_clamped: bool = False
+
+
+class PositionTracker:
+    """위치(pct)를 바퀴 수와 함께 이어 본다. pct가 0.5 넘게 줄면 다음 바퀴, 0.5 넘게 늘면 이전 바퀴.
+
+    measure_corner·occurrence_samples와 같은 펼치기 규칙이다. 위치 단위는 바퀴(1.0 = 한 바퀴).
+    """
+
+    def __init__(self, turn: int = 0, last_pct: float | None = None) -> None:
+        self.turn = turn
+        self._last = last_pct
+
+    def update(self, pct: float) -> float | None:
+        """pct를 넣고 펼친 위치(바퀴 + pct)를 돌려준다. 유한하지 않은 pct는 무시하고 None."""
+        if not math.isfinite(pct):
+            return None
+        if self._last is not None:
+            if pct - self._last < -0.5:
+                self.turn += 1
+            elif pct - self._last > 0.5:
+                self.turn -= 1
+        self._last = pct
+        return self.turn + pct
 
 
 @dataclass(frozen=True)
@@ -50,22 +79,14 @@ class _Track:
 def _unroll(samples: Sequence[Frame], length: float) -> _Track:
     """위치(pct)로 펼친다. pct가 0.5 넘게 줄면 다음 바퀴, 0.5 넘게 늘면 이전 바퀴."""
     track = _Track([], [], [], [])
-    turn = 0
-    prev: float | None = None
+    tracker = PositionTracker()
     for i, f in enumerate(samples):
-        pct = f.lap_dist_pct
-        if not math.isfinite(pct):
+        if tracker.update(f.lap_dist_pct) is None:
             continue
-        if prev is not None:
-            if pct - prev < -0.5:
-                turn += 1
-            elif pct - prev > 0.5:
-                turn -= 1
         track.frames.append(f)
         track.orig.append(i)
-        track.turns.append(turn)
-        track.pos.append((turn + pct) * length)
-        prev = pct
+        track.turns.append(tracker.turn)
+        track.pos.append((tracker.turn + f.lap_dist_pct) * length)
     return track
 
 
@@ -134,28 +155,45 @@ def _onset(
     x_max: float,
     value: Callable[[Frame], float],
     threshold: float,
+    *,
+    already_on_counts: bool,
 ) -> float | None:
     """[x, x_max] 안에서 값이 처음 threshold 이상이 되는 위치. x는 샘플 i에 닿거나 i-1과 i 사이.
 
-    x에서의 보간 값이 이미 threshold 이상이면 x. 그 뒤 샘플(hi까지) 중 위치가 [x, x_max] 밖이거나
-    값이 유한하지 않은 것은 건너뛰고, 교차 위치는 직전 점과 선형 보간한다(직전 점이 없으면 그 샘플).
+    x에서의 보간 값이 이미 threshold 이상이면:
+    - already_on_counts면 x (브레이크: 창 시작에서 이미 밟는 중)
+    - 아니면 값이 threshold 아래로 내려갔다가 다시 넘는 교차만 센다
+      (스로틀: 정점부터 풀 스로틀이면 늦게 밟은 것이 아님)
+    그 뒤 샘플(hi까지) 중 위치가 [x, x_max] 밖이거나 값이 유한하지 않은 것은 건너뛰고,
+    교차 위치는 직전 점과 선형 보간한다(직전 점이 없으면 그 샘플).
     """
     v0 = _value_at(track, i, x, value)
-    if math.isfinite(v0) and v0 >= threshold:
-        return x
-    prev: tuple[float, float] | None = (x, v0) if math.isfinite(v0) else None
+    # armed = threshold 아래 값을 보았다(교차를 기다리는 중). already_on_counts가 아니면(스로틀)
+    # 유한한 아래 값을 본 뒤에만 무장한다 — 정점 값이 유한하지 않다고 바로 교차로 치지 않는다.
+    armed = already_on_counts
+    prev: tuple[float, float] | None = None
+    if math.isfinite(v0):
+        if v0 >= threshold:
+            if already_on_counts:
+                return x
+            armed = False
+        else:
+            armed = True
+            prev = (x, v0)
     first = i + 1 if track.pos[i] == x else i
     for j in range(first, hi + 1):
         u = track.pos[j]
         v = value(track.frames[j])
         if not (x <= u <= x_max and math.isfinite(v)):
             continue
-        if v >= threshold:
+        if v < threshold:
+            armed = True
+            prev = (u, v)
+        elif armed:
             if prev is None:
                 return u
             px, pv = prev
             return px + (threshold - pv) / (v - pv) * (u - px)
-        prev = (u, v)
     return None
 
 
@@ -201,14 +239,17 @@ def measure_corner(
         return None
     i_min = min(corner_idx, key=lambda i: track.frames[i].speed)
 
-    brake = _onset(track, i0, w_start, i_min, pos[i_min], _brake, BRAKE_ON)
-    throttle = _onset(track, i_min, pos[i_min], i1, end, _throttle, THROTTLE_ON)
+    brake = _onset(track, i0, w_start, i_min, pos[i_min], _brake, BRAKE_ON, already_on_counts=True)
+    throttle = _onset(
+        track, i_min, pos[i_min], i1, end, _throttle, THROTTLE_ON, already_on_counts=False
+    )
     duration = _value_at(track, i1, end, _time) - _value_at(track, i0, w_start, _time)
     return CornerMetrics(
         brake_m=None if brake is None else brake - start,
         min_speed=track.frames[i_min].speed,
         throttle_m=None if throttle is None else throttle - start,
         time_in_window=duration,
+        brake_at_window_start=brake is not None and brake == w_start,
     )
 
 
@@ -246,6 +287,7 @@ def _delta(corner: int, lap: CornerMetrics, ref: CornerMetrics) -> CornerDelta:
         min_speed=lap.min_speed - ref.min_speed,
         throttle_m=diff(lap.throttle_m, ref.throttle_m),
         loss_s=lap.time_in_window - ref.time_in_window,
+        brake_clamped=lap.brake_at_window_start or ref.brake_at_window_start,
     )
 
 
@@ -292,3 +334,52 @@ def compare_laps(
         if d is not None:
             deltas.append(d)
     return deltas
+
+
+_CROSSING_CONTEXT = 30  # 시작 통과를 찾을 때 볼 lead_in 꼬리 샘플 수(랩 카운터 어긋남 대비)
+
+
+def crossing_lap_time(lap: Lap, next_head: Sequence[Frame]) -> float | None:
+    """보간한 출발선 통과 시각으로 잰 랩타임 = 끝 통과 − 시작 통과.
+
+    각 통과 시각은 펼친 위치가 바퀴 경계를 넘는 두 샘플 사이에서 선형 보간한다(lead_in 꼬리와
+    next_head 머리 사용). 샘플 위상과 관계없이 같은 주행이면 같은 값이 나온다. 시작이나 끝 통과를
+    샘플이 감싸지 못하면 None.
+    """
+    samples = lap.lead_in[-_CROSSING_CONTEXT:] + lap.frames + tuple(next_head)
+    track = _unroll(samples, 1.0)
+    turn = _entry_turn(track, lap.number)
+    if turn is None:
+        return None
+    i0 = _first_at_or_after(track.pos, float(turn))
+    i1 = _first_at_or_after(track.pos, float(turn + 1))
+    if i0 is None or i1 is None:
+        return None
+    return _value_at(track, i1, float(turn + 1), _time) - _value_at(track, i0, float(turn), _time)
+
+
+def corner_end_tracker(lap: Lap, span: CornerSpan) -> tuple[PositionTracker, float] | None:
+    """lap에 진입한 span의 끝 위치(바퀴 단위)와, lap.lead_in + lap.frames까지 펼친 추적기.
+
+    다음 랩 프레임의 pct를 추적기에 넣어 돌려받은 위치가 끝 위치 이상이면 코너 끝을 지난 것이다
+    (출발선 직전 샘플이 새 랩 번호를 달고 와도 펼친 위치로 판단한다).
+    """
+    track = _unroll(lap.lead_in + lap.frames, 1.0)
+    turn = _entry_turn(track, lap.number)
+    if turn is None or not track.frames:
+        return None
+    tracker = PositionTracker(track.turns[-1], track.frames[-1].lap_dist_pct)
+    return tracker, _corner_end(turn, span, 1.0)
+
+
+def line_tracker(lap: Lap) -> tuple[PositionTracker, float] | None:
+    """lap 끝의 출발선 위치(바퀴 단위)와, lap.lead_in + lap.frames까지 펼친 추적기.
+
+    다음 프레임의 pct를 넣어 돌려받은 위치가 출발선 위치 이상이면 실제로 출발선을 지난 것이다
+    (랩 카운터가 일찍 바뀌어 새 랩 번호를 단 출발선 직전 샘플은 아직 지나지 않은 것).
+    """
+    track = _unroll(lap.lead_in + lap.frames, 1.0)
+    turn = _entry_turn(track, lap.number)
+    if turn is None or not track.frames:
+        return None
+    return PositionTracker(track.turns[-1], track.frames[-1].lap_dist_pct), float(turn + 1)
