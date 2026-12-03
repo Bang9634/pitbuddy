@@ -7,6 +7,7 @@
 실제로 시간이 는다.
 """
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -129,6 +130,37 @@ def synthetic_lap(
     그 스로틀을 유지한다(속도 곡선은 같음).
     prev/next_는 이웃 랩의 설정(없으면 이 랩과 같음).
     """
+    frames, _ = _lap_frames(
+        lap,
+        t0,
+        0.0,
+        brake_shift_m=brake_shift_m,
+        min_speed_delta_kmh=min_speed_delta_kmh,
+        exit_throttle=exit_throttle,
+        off_track=off_track,
+        pit=pit,
+        corners=corners,
+        prev=prev,
+        next_=next_,
+    )
+    return frames
+
+
+def _lap_frames(
+    lap: int,
+    t0: float,
+    phase: float,
+    *,
+    brake_shift_m: dict[int, float] | None = None,
+    min_speed_delta_kmh: dict[int, float] | None = None,
+    exit_throttle: dict[int, float] | None = None,
+    off_track: bool = False,
+    pit: bool = False,
+    corners: Sequence[SyntheticCorner] | None = None,
+    prev: dict[str, Any] | None = None,
+    next_: dict[str, Any] | None = None,
+) -> tuple[list[Frame], float]:
+    """랩 하나의 프레임과 정확한 랩타임. t0 = 출발선을 지난 시각, 첫 샘플은 t0 + phase."""
     me = _LapSettings(brake_shift_m or {}, min_speed_delta_kmh or {}, exit_throttle or {})
 
     def neighbor(kw: dict[str, Any] | None) -> _LapSettings:
@@ -146,7 +178,7 @@ def synthetic_lap(
     dist = np.arange(len(speed)) * _DS
     elapsed = np.concatenate([[0.0], np.cumsum(_DS / speed[:-1])])
     lap_time = elapsed[-1] + _DS / speed[-1]
-    times = np.arange(0.0, lap_time, DT)
+    times = np.arange(phase, lap_time, DT)
 
     frames: list[Frame] = []
     for t in times:
@@ -171,17 +203,25 @@ def synthetic_lap(
                 incidents=0,
             )
         )
-    return frames
+    return frames, float(lap_time)
 
 
 def synthetic_session_frames(laps: list[dict[str, Any]]) -> list[Frame]:
-    """laps의 각 dict는 synthetic_lap 키워드 인자. 랩 번호는 1부터 이어진다."""
+    """laps의 각 dict는 synthetic_lap 키워드 인자. 랩 번호는 1부터 이어진다.
+
+    세션 전체를 하나의 60Hz 시간축(session_time = k·DT)으로 샘플링한다. 랩 경계에서 샘플 위상이
+    다시 0이 되지 않으므로 출발선을 넘는 창의 시간도 실제 주행처럼 연속이다.
+    """
     frames: list[Frame] = []
-    t = 0.0
+    crossing = 0.0  # 출발선을 지난 정확한 시각
     for number, kwargs in enumerate(laps, start=1):
         prev = laps[number - 2] if number > 1 else None
         next_ = laps[number] if number < len(laps) else None
-        lap_frames = synthetic_lap(number, t, prev=prev, next_=next_, **kwargs)
+        first_tick = math.ceil(crossing / DT - 1e-9)
+        phase = first_tick * DT - crossing
+        lap_frames, lap_time = _lap_frames(
+            number, crossing, phase, prev=prev, next_=next_, **kwargs
+        )
         frames += lap_frames
-        t = lap_frames[-1].session_time + DT
+        crossing += lap_time
     return frames

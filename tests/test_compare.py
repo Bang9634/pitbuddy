@@ -1,0 +1,280 @@
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from pitbuddy.analysis.compare import (
+    CornerMetrics,
+    compare_laps,
+    compare_occurrence,
+    measure_corner,
+    occurrence_samples,
+)
+from pitbuddy.analysis.laps import Lap, LapSplitter
+from pitbuddy.geometry import CornerSpan
+from pitbuddy.telemetry.frame import Frame
+from tests.synthetic import (
+    CORNERS,
+    DT,
+    TRACK_LENGTH_M,
+    V_STRAIGHT,
+    SyntheticCorner,
+    synthetic_session_frames,
+)
+
+L = TRACK_LENGTH_M
+SAMPLE_M = V_STRAIGHT * DT  # 직선에서 60Hz 샘플 간격(약 1.16m): 브레이크·스로틀 시작 위치의 양자화
+
+
+def spans(corners: list[SyntheticCorner]) -> list[CornerSpan]:
+    return [CornerSpan(i, c.start_pct, c.end_pct) for i, c in enumerate(corners, start=1)]
+
+
+SPANS = spans(CORNERS)
+
+
+def session_laps(laps: list[dict[str, Any]]) -> list[Lap]:
+    """합성 세션을 LapSplitter로 나눈 완성 랩들(마지막 랩은 나오지 않는다)."""
+    splitter = LapSplitter()
+    return [lap for f in synthetic_session_frames(laps) if (lap := splitter.feed(f)) is not None]
+
+
+def middle_lap(**kwargs: Any) -> Lap:
+    """같은 설정 랩 3개 중 2랩(lead_in = 1랩)."""
+    return session_laps([kwargs, kwargs, kwargs])[1]
+
+
+def test_brake_early_detected() -> None:
+    ref = middle_lap()
+    lap = middle_lap(brake_shift_m={2: -12})
+    d = compare_laps(lap, ref, SPANS, L)[1]
+    assert d.corner == 2
+    assert d.brake_m == pytest.approx(-12, abs=2)
+    assert d.loss_s > 0.05
+
+
+def test_brake_early_only_in_that_corner() -> None:
+    deltas = compare_laps(middle_lap(brake_shift_m={2: -12}), middle_lap(), SPANS, L)
+    assert [d.corner for d in deltas] == [1, 2, 3]
+    for d in (deltas[0], deltas[2]):
+        assert d.brake_m == pytest.approx(0, abs=SAMPLE_M)
+        assert d.loss_s == pytest.approx(0, abs=0.005)
+
+
+def test_identical_laps_zero_delta() -> None:
+    # 같은 설정의 2랩과 3랩: 세션 시간축에서 샘플 위상이 서로 다르다.
+    laps = session_laps([{}, {}, {}, {}])
+    deltas = compare_laps(laps[2], laps[1], SPANS, L)
+    assert len(deltas) == 3
+    for d in deltas:
+        assert d.loss_s == pytest.approx(0, abs=0.005)
+        assert d.brake_m == pytest.approx(0, abs=SAMPLE_M)
+        assert d.throttle_m == pytest.approx(0, abs=SAMPLE_M)
+        assert d.min_speed == pytest.approx(0, abs=0.05)
+
+
+def test_min_speed_delta() -> None:
+    d = compare_laps(middle_lap(min_speed_delta_kmh={3: -5}), middle_lap(), SPANS, L)[2]
+    assert d.corner == 3
+    assert d.min_speed * 3.6 == pytest.approx(-5, abs=1)
+    assert d.loss_s > 0
+
+
+def test_metrics_of_default_corner() -> None:
+    lap = middle_lap()
+    m = measure_corner(occurrence_samples(lap, SPANS[1]), 2, SPANS[1], 0.30, L)
+    assert m is not None
+    # 코너 2: 브레이크 1500m(코너 시작), 정점 120km/h, 정점+5m(1625m)에서 가속 시작
+    assert m.brake_m == pytest.approx(0, abs=1.5)
+    assert m.min_speed * 3.6 == pytest.approx(120, abs=0.5)
+    assert m.throttle_m == pytest.approx(125, abs=2)
+    assert m.time_in_window > 450 / V_STRAIGHT  # 창 [1350, 1800]m를 직선 속도보다 느리게
+
+
+def test_no_brake_corner_returns_none() -> None:
+    lap = middle_lap()
+    coasting = replace(
+        lap,
+        frames=tuple(replace(f, brake=0.0) for f in lap.frames),
+        lead_in=tuple(replace(f, brake=0.0) for f in lap.lead_in),
+    )
+    m = measure_corner(occurrence_samples(coasting, SPANS[0]), 2, SPANS[0], 0.88, L)
+    assert m is not None and m.brake_m is None
+    d = compare_laps(coasting, lap, SPANS, L)[0]
+    assert d.brake_m is None
+    assert d.min_speed == pytest.approx(0, abs=0.05)
+
+
+def test_previous_corner_end_limits_window() -> None:
+    lap = middle_lap()
+    samples = occurrence_samples(lap, SPANS[1])
+    wide = measure_corner(samples, 2, SPANS[1], 0.30, L)  # 창 시작 = 1500-150 = 1350m
+    narrow = measure_corner(samples, 2, SPANS[1], 0.47, L)  # 창 시작 = 직전 코너 끝 1410m
+    assert wide is not None and narrow is not None
+    assert wide.time_in_window - narrow.time_in_window == pytest.approx(60 / V_STRAIGHT, abs=1e-3)
+
+
+def test_close_corner_ignores_previous_brake() -> None:
+    # 코너 1: 600~720m, 코너 2: 750~900m. 코너 2의 start-150m(600m)는 코너 1 브레이크 지점이지만
+    # 탐색 창은 직전 코너 끝(720m)부터다. 코너 1 브레이크만 6m 늦춘다.
+    corners = [SyntheticCorner(0.20, 0.24, 90), SyntheticCorner(0.25, 0.30, 120)]
+    ref = middle_lap(corners=corners)
+    lap = middle_lap(corners=corners, brake_shift_m={1: 6})
+    deltas = compare_laps(lap, ref, spans(corners), L)
+    assert [d.corner for d in deltas] == [1, 2]
+    assert deltas[0].brake_m == pytest.approx(6, abs=1.5)
+    d2 = deltas[1]
+    assert d2.brake_m == pytest.approx(0, abs=SAMPLE_M)
+    assert d2.loss_s == pytest.approx(0, abs=0.005)
+
+
+def test_dirty_window_returns_none() -> None:
+    lap = middle_lap()
+    # 코너 2의 창 [1350, 1800]m 안(0.52)에 트랙 이탈 프레임
+    dirty = replace(
+        lap,
+        frames=tuple(
+            replace(f, track_surface=0) if 0.52 <= f.lap_dist_pct <= 0.53 else f for f in lap.frames
+        ),
+    )
+    assert measure_corner(occurrence_samples(dirty, SPANS[1]), 2, SPANS[1], 0.30, L) is None
+    assert [d.corner for d in compare_laps(dirty, lap, SPANS, L)] == [1, 3]
+    assert [d.corner for d in compare_laps(lap, dirty, SPANS, L)] == [1, 3]
+
+
+def test_off_track_outside_window_has_no_effect() -> None:
+    # 합성 off_track은 0.40~0.42(1200~1260m): 어느 코너 창에도 들지 않는다.
+    deltas = compare_laps(middle_lap(off_track=True), middle_lap(), SPANS, L)
+    assert [d.corner for d in deltas] == [1, 2, 3]
+
+
+SF = SyntheticCorner(0.985, 0.06, 90)  # 브레이크 2955m, 정점은 출발선 뒤
+SF_SPAN = CornerSpan(1, 0.985, 0.06)
+
+
+def sf_occurrence(laps: list[Lap], entry: int) -> tuple[Frame, ...]:
+    """entry 랩에 진입한 출발선 코너의 samples(다음 랩 전체를 next_head로 넘김)."""
+    lap = next(lap for lap in laps if lap.number == entry)
+    following = next(lap for lap in laps if lap.number == entry + 1)
+    return occurrence_samples(lap, SF_SPAN, following.frames)
+
+
+def test_corner_across_sf_measured_unrolled() -> None:
+    # 2랩에 진입한 출발선 코너만 12m 일찍 브레이크
+    ref_laps = session_laps([{"corners": [SF]}] * 4)
+    laps = session_laps(
+        [
+            {"corners": [SF]},
+            {"corners": [SF], "brake_shift_m": {1: -12}},
+            {"corners": [SF]},
+            {"corners": [SF]},
+        ]
+    )
+    d = compare_occurrence(
+        sf_occurrence(laps, 2), 2, sf_occurrence(ref_laps, 2), 2, SF_SPAN, 0.06, L
+    )
+    assert d is not None
+    assert d.corner == 1
+    assert d.brake_m == pytest.approx(-12, abs=2)
+    assert d.loss_s > 0.05
+    m = measure_corner(sf_occurrence(ref_laps, 2), 2, SF_SPAN, 0.06, L)
+    assert m is not None
+    assert m.brake_m == pytest.approx(0, abs=1.5)
+    # 정점(시작 + 0.4 × 225m = 90m 뒤)은 출발선 너머. 펼친 거리라 한 바퀴(3000m) 차이가 없다.
+    assert m.throttle_m == pytest.approx(95, abs=2)
+
+
+def test_compare_laps_skips_corners_across_sf() -> None:
+    laps = session_laps([{"corners": [SF]}] * 4)
+    assert compare_laps(laps[2], laps[1], [SF_SPAN], L) == []
+
+
+def test_sf_corner_entry_lap_chooses_occurrence() -> None:
+    # 같은 samples(2랩 + 3랩)라도 entry_lap=3이면 3랩 끝의 진입(창이 samples 밖) → None
+    laps = session_laps([{"corners": [SF]}] * 4)
+    assert measure_corner(sf_occurrence(laps, 2), 3, SF_SPAN, 0.06, L) is None
+
+
+def test_sf_window_time_independent_of_earlier_corner() -> None:
+    # 앞 코너 브레이크가 바뀌어 랩타임(샘플 위상)이 달라져도,
+    # 바뀌지 않은 출발선 코너의 창 시간은 같다(남는 차이는 60Hz 보간 오차 ~5µs).
+    corners = [SyntheticCorner(0.20, 0.30, 90), SF]
+    sf_span = CornerSpan(2, 0.985, 0.06)
+    times: list[float] = []
+    for shift in (0.0, -12.0, -7.3):
+        laps = session_laps([{"corners": corners, "brake_shift_m": {1: shift}}] * 4)
+        samples = occurrence_samples(laps[1], sf_span, laps[2].frames)
+        m = measure_corner(samples, 2, sf_span, 0.30, L)
+        assert m is not None
+        times.append(m.time_in_window)
+    assert times[1] == pytest.approx(times[0], abs=1e-5)
+    assert times[2] == pytest.approx(times[0], abs=1e-5)
+
+
+def test_corner_near_start_uses_lead_in() -> None:
+    # 시작 0.02(60m): 창 시작 60-150 = -90m는 직전 랩(2910m)
+    corners = [SyntheticCorner(0.02, 0.10, 90), SyntheticCorner(0.50, 0.60, 120)]
+    near = spans(corners)[0]
+    lap = middle_lap(corners=corners)
+    m = measure_corner(occurrence_samples(lap, near), 2, near, 0.60, L)
+    assert m is not None
+    assert m.brake_m == pytest.approx(0, abs=1.5)
+    no_lead = replace(lap, lead_in=())
+    assert measure_corner(occurrence_samples(no_lead, near), 2, near, 0.60, L) is None
+    deltas = compare_laps(
+        middle_lap(corners=corners, brake_shift_m={1: -12}), lap, spans(corners), L
+    )
+    assert [d.corner for d in deltas] == [1, 2]
+    assert deltas[0].brake_m == pytest.approx(-12, abs=2)
+
+
+def test_corner_ending_at_line_measured() -> None:
+    # 끝이 1.0에 닿는 코너는 T4가 end≈0.0(end<start)으로 낸다 → 다음 랩 첫 샘플이 있어야 측정된다.
+    corners = [SyntheticCorner(0.90, 1.0, 120)]
+    span = CornerSpan(1, 0.90, 0.0)
+    laps = session_laps([{"corners": corners}] * 4)
+    with_head = occurrence_samples(laps[1], span, laps[2].frames)
+    assert with_head[-1] == laps[2].frames[0]
+    m = measure_corner(with_head, 2, span, 0.0, L)
+    assert m is not None
+    assert m.brake_m == pytest.approx(0, abs=1.5)
+    assert measure_corner(occurrence_samples(laps[1], span), 2, span, 0.0, L) is None
+    d = compare_occurrence(with_head, 2, with_head, 2, span, 0.0, L)
+    assert d is not None and d.loss_s == 0.0
+
+
+def test_occurrence_samples_trims_next_head() -> None:
+    laps = session_laps([{"corners": [SF]}] * 4)
+    lap, nxt = laps[1], laps[2]
+    # 출발선 코너: 다음 랩 머리는 코너 끝(0.06)을 처음 넘는 샘플까지
+    samples = occurrence_samples(lap, SF_SPAN, nxt.frames)
+    head = samples[len(lap.lead_in) + len(lap.frames) :]
+    assert head[-1].lap_dist_pct >= 0.06 > head[-2].lap_dist_pct
+    assert head == nxt.frames[: len(head)]
+    # 랩 안에서 끝나는 코너: 다음 랩 머리는 넣지 않는다
+    plain = CornerSpan(1, 0.20, 0.30)
+    assert occurrence_samples(lap, plain, nxt.frames) == lap.lead_in + lap.frames
+
+
+def test_unroll_uses_position_not_lap_counter() -> None:
+    # 랩 카운터가 출발선 통과보다 2프레임 늦게, 또는 2프레임 일찍 바뀌어도 결과가 같다.
+    laps = session_laps([{"corners": [SF]}] * 4)
+    samples = sf_occurrence(laps, 2)
+    base = measure_corner(samples, 2, SF_SPAN, 0.06, L)
+    cross = next(i for i in range(1, len(samples)) if samples[i].lap > samples[i - 1].lap)
+
+    late = list(samples)
+    for i in (cross, cross + 1):
+        late[i] = replace(late[i], lap=late[i].lap - 1)
+    early = list(samples)
+    for i in (cross - 2, cross - 1):
+        early[i] = replace(early[i], lap=early[i].lap + 1)
+
+    for variant in (late, early):
+        m = measure_corner(variant, 2, SF_SPAN, 0.06, L)
+        assert m == base
+
+
+def test_metrics_type() -> None:
+    m = measure_corner(occurrence_samples(middle_lap(), SPANS[0]), 2, SPANS[0], 0.88, L)
+    assert isinstance(m, CornerMetrics)

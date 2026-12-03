@@ -240,7 +240,8 @@ class Lap:
     lap_time: float              # 마지막 프레임 - 첫 프레임 session_time
     valid: bool
     invalid_reason: str | None   # "first", "pit", "off_track", "incident", "incomplete", "lap_jump"
-    lead_in: tuple[Frame, ...]   # 직전 랩의 전체 프레임. 랩 번호가 이어지지 않거나 첫 랩이면 ()
+    lead_in: tuple[Frame, ...]   # 직전 랩의 프레임(피트 정차 구간은 정차마다 첫·마지막 정차 프레임만 남김). 랩 번호가 이어지지 않거나 첫 랩이면 ()
+                                 # 압축된 프레임은 모두 피트 프레임이라 그 구간을 포함한 창은 window_is_clean에서 어차피 깨끗하지 않다
 
 def window_is_clean(frames: Sequence[Frame]) -> bool
     # 비교 창 안의 프레임이 모두 정상 주행인지: on_pit_road False, track_surface가 -1·0·1·2가 아님(None이면 건너뜀),
@@ -365,13 +366,19 @@ class CornerDelta:
 def measure_corner(samples: Sequence[Frame], entry_lap: int, span: CornerSpan, prev_end_pct: float,
                    track_length_m: float) -> CornerMetrics | None
     # samples: entry_lap에 진입한 이 코너의 비교 창을 포함하는 연속 프레임(직전 랩 꼬리 ~ 다음 랩 머리 가능).
-    # 거리는 lap 번호가 바뀔 때 track_length_m을 더해 펼친 뒤 "entry_lap의 코너 시작" 기준으로 잰다.
-    # 창의 시작·끝을 샘플이 감싸지 못하거나 window_is_clean(창)이 False면 None
+    # 거리는 lap_dist_pct × track_length_m으로 펼친다. 펼치기는 랩 번호가 아니라 위치로 한다: 연속한 두 샘플의
+    # pct가 0.5 넘게 줄면 한 바퀴를 더하고 0.5 넘게 늘면 뺀다(출발선에서 랩 카운터와 위치가 몇 프레임 어긋나도
+    # 끊기지 않음). 랩 번호는 entry_lap이 몇 번째 바퀴인지 정할 때만 쓴다(출발선에서 먼 pct 0.1~0.9 샘플의 다수결).
+    # 거리는 "entry_lap의 코너 시작" 기준. 직전 코너 끝은 코너 시작에서 진행 반대 방향으로 가장 가까운 그 위치.
+    # min_speed는 코너 [start, end] 안 최저 속도. 브레이크·스로틀 시작 위치는 앞 샘플과 선형 보간.
+    # 창의 시작·끝을 샘플이 감싸지 못하거나 window_is_clean(창 + 경계 앞뒤 샘플)이 False면 None
 def occurrence_samples(lap: Lap, span: CornerSpan, next_head: Sequence[Frame] = ()) -> tuple[Frame, ...]
     # lap에 진입한 코너의 samples = lap.lead_in + lap.frames + next_head
     # next_head: 다음 랩의 머리. 출발선을 넘는 코너는 코너 끝까지, 그 밖의 코너도 창 끝이 랩 마지막 샘플 뒤면 다음 랩 첫 샘플을 넣는다
 def compare_laps(lap: Lap, ref: Lap, corners: list[CornerSpan], track_length_m: float) -> list[CornerDelta]
-    # 출발선을 넘지 않는 코너만. 어느 한쪽이 None인 코너는 결과에서 뺀다
+    # 출발선을 넘지 않는 코너만(끝이 출발선인 코너는 T4가 end≈0.0 < start로 내므로 제외 → compare_occurrence와
+    # next_head로 처리). 직전 코너 끝은 corners에서 진행 반대 방향으로 가장 가까운 코너(첫 코너는 마지막 코너, 원형).
+    # 어느 한쪽이 None인 코너는 결과에서 뺀다
 def compare_occurrence(samples: Sequence[Frame], entry_lap: int, ref_samples: Sequence[Frame], ref_entry_lap: int,
                        span: CornerSpan, prev_end_pct: float, track_length_m: float) -> CornerDelta | None
 ```
@@ -390,7 +397,12 @@ def test_corner_across_sf_measured_unrolled(): # 출발선 코너(0.985→0.06),
 def test_corner_near_start_uses_lead_in():     # 시작 0.02인 코너: 창(start-150m)이 직전 랩으로 넘어감 → lead_in으로 측정, lead_in이 ()면 None
 def test_close_corner_ignores_previous_brake():# 코너 사이가 짧은 합성 트랙에서 앞 코너만 brake_shift → 뒤 코너 brake_m ≈ 0, loss_s ≈ 0
 def test_dirty_window_returns_none():          # 창 안에 off_track 프레임 → None (창 밖의 off_track은 영향 없음)
+def test_corner_ending_at_line_measured():     # 끝이 1.0에 닿는 코너(end≈0.0) → next_head 첫 샘플로 측정(None 아님), next_head 없으면 None
+def test_sf_window_time_independent_of_earlier_corner(): # 앞 코너 브레이크만 바뀐 세션들에서 출발선 코너 창 시간이 같음(abs 1e-5)
+def test_unroll_uses_position_not_lap_counter(): # 랩 카운터가 출발선 통과보다 2프레임 늦거나 일찍 바뀌어도 결과 동일
 ```
+
+합성 세션(`synthetic_session_frames`)은 세션 전체를 하나의 60Hz 시간축(`session_time = k·DT`)으로 샘플링한다. 랩마다 위치 0에서 샘플을 다시 시작하면 출발선을 넘는 창의 시간이 랩타임에 따라 ~13ms 흔들린다. 남는 차이(~5µs)는 60Hz 샘플 사이 선형 보간 오차다. `synthetic_lap` 단독 호출은 그대로 위치 0에서 시작한다.
 
 - [ ] **Step 2~4:** 실패 확인 → 구현 → 통과
 - [ ] **Step 5: Commit** `feat: 코너별 레퍼런스 비교`

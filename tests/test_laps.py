@@ -57,7 +57,8 @@ def test_lap_time_is_last_minus_first_frame() -> None:
     assert lap2.lap_time == pytest.approx(
         lap2_frames[-1].session_time - lap2_frames[0].session_time
     )
-    assert lap2.lap_time == pytest.approx(47.78, abs=0.01)
+    # 세션 전체 60Hz 시간축이라 첫·마지막 샘플 위치(위상)에 따라 실제 랩타임보다 최대 한 틱 짧다.
+    assert lap2.lap_time == pytest.approx(47.767, abs=0.001)
 
 
 def test_off_track_lap_invalid() -> None:
