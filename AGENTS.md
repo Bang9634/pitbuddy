@@ -44,7 +44,7 @@ fixtures/       개인정보를 지운 실제 주행 데이터(.npz)
 - worktree는 `.claude/worktrees/<주제>`에 `origin/main` 기준으로 만들고 `git branch --unset-upstream`을 실행한다.
 - 브랜치: `feat/…`, `fix/…`, `docs/…`, `chore/…`. 커밋 메시지: `feat: 한국어 요약` 형식.
 - 역할: 사람 = 방향 결정·실주행 테스트·데이터 제공 / 리드(Claude 메인 세션) = 이슈·일정, 작업 배분, 설계 정합성 확인, 통합, 머지 / 구현 = Claude 서브에이전트 / 리뷰 = Codex.
-- 흐름: 검사 통과 → PR → 리드가 `codex review --base main`으로 리뷰받고 지적 처리 → CI 녹색이면 리드가 머지하고 PR에 머지 근거를 남긴다.
+- 흐름: 검사 통과 → PR → 리드가 `git fetch origin` 후 `codex review --base origin/main`으로 리뷰받고 지적 처리 → **수정으로 diff가 바뀌면 다시 리뷰** → 지적이 없고 CI 녹색이면 리드가 머지하고 PR에 머지 근거를 남긴다.
 - **사람의 승인 없이 머지하지 않는 것:** `docs/design.md`의 방향 변경, 계획(`docs/plans/`)에서 벗어난 범위·인터페이스 변경, 계획에 없는 런타임 의존성, 라이선스·개인정보·보안 관련 변경, 사용자에게 보이는 동작의 결정.
 - 비판적 검토(`codex exec -s read-only`): 계약 확정, 통합 직전, 단계 종료, 설계 변경 때. 결과는 GitHub 이슈에 남긴다.
 - PR 본문에는 변경 요약만 쓴다. AI 생성 표기나 머지 경위는 쓰지 않는다.

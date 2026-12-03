@@ -25,6 +25,8 @@ dev = [
 
 [tool.ruff]
 line-length = 100
+# docs/의 코드 블록은 계획용 의사 코드라 포맷·린트하지 않는다.
+extend-exclude = ["docs"]
 target-version = "py312"
 
 [tool.ruff.lint]
