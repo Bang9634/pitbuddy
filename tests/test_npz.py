@@ -116,3 +116,36 @@ def test_npz_rejects_non_finite_time(tmp_path: Path, bad: float) -> None:
     write_npz(tmp_path / "s.npz", synthetic_session(), frames)
     with pytest.raises(ValueError, match="session_time"):
         NpzSource(tmp_path / "s.npz")
+
+
+def test_npz_rejects_decreasing_unsigned_time(tmp_path: Path) -> None:
+    import json
+    from dataclasses import asdict
+
+    import numpy as np
+
+    meta = {"version": 1, "session": asdict(synthetic_session())}
+    cols = {
+        name: np.zeros(2)
+        for name in (
+            "lap_dist",
+            "lap_dist_pct",
+            "speed",
+            "throttle",
+            "brake",
+            "steering",
+            "fuel_level",
+        )
+    }
+    with (tmp_path / "s.npz").open("wb") as fh:
+        np.savez_compressed(
+            fh,
+            __meta__=np.asarray(json.dumps(meta)),
+            session_time=np.asarray([2, 1], dtype=np.uint64),
+            lap=np.ones(2, dtype=np.int64),
+            gear=np.ones(2, dtype=np.int64),
+            on_pit_road=np.zeros(2, dtype=bool),
+            **cols,
+        )
+    with pytest.raises(ValueError, match="session_time"):
+        NpzSource(tmp_path / "s.npz")

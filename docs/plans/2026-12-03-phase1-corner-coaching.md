@@ -292,7 +292,7 @@ def find_track_file(session: SessionInfo, dirs: list[Path]) -> TrackFile | None 
 - 끝 = 극소점 이후 다음 속도 극대점까지 안에서 `throttle >= 0.98`이고 `|steering| < 0.05 rad`가 처음 함께 성립한 지점(풀 스로틀이어도 핸들을 꺾고 있으면 아직 코너). 그 안에 없으면 다음 속도 극대점.
 - 인접 코너가 겹치면 두 극소점의 중간에서 자른다. 번호는 lap_dist 순서대로 1부터, 출발선에 걸친 코너는 `end < start`. 극소점이 없으면 빈 리스트.
 
-`derive_speak_zones`: 코너 구간 밖에서 `throttle >= 0.98`이고 `brake == 0`이 연속 2.0초 이상인 구간. 트랙 파일이 있으면 파일 값이 우선한다(엔진에서 처리, T10).
+`derive_speak_zones`: 코너 구간 밖에서 `throttle >= 0.98`, `brake == 0`, `|steering| < 0.05 rad`가 연속 2.0초 이상인 구간(코너 끝을 대체 규칙으로 잡았어도 핸들을 꺾는 동안은 구간이 아님). 트랙 파일이 있으면 파일 값이 우선한다(엔진에서 처리, T10).
 
 트랙 파일 YAML:
 
@@ -443,8 +443,8 @@ class Templates:
 
 @dataclass(frozen=True)
 class Piece:
-    key: str    # 음성 파일 이름(확장자 제외). 문장: "tpl.<template_id>.<변형>.<슬롯>", 숫자: "num.<단어>"
-                # 슬롯 = 이 문장 조각 바로 뒤에 오는 자리표시자 이름, 마지막 조각은 "end". 예: "tpl.coach.brake_early.strong.loss_s"
+    key: str    # 음성 파일 이름(확장자 제외). 문장: "tpl.<template_id>.<변형>.<자리표시자 순서>.<순번>", 숫자: "num.<단어>"
+                # 예: "tpl.coach.brake_early.strong.corner-loss_s-distance_m.1". 순서가 바뀌면 이름도 바뀐다
     text: str   # TTS에 넣을 글자
 ```
 
@@ -463,7 +463,7 @@ coach.brake_early:
   short: "{corner}번, 브레이크 {distance_m}미터 늦게."
 ```
 
-ko/en 모두 `TEMPLATE_PARAMS`의 5개 template_id에 대해 `strong`, `light`, `short`를 둔다. `strong`의 자리표시자 집합은 `TEMPLATE_PARAMS`와 같아야 하고, `light`·`short`는 부분집합이면 된다. `variant="full"`은 메시지의 strength(strong/light)를 쓴다. 문장 조각의 key는 템플릿 ID·변형·뒤에 오는 자리표시자로 정해진다. 문구만 다듬으면 등록한 음성이 유지되고, 자리표시자 순서를 바꾸면 이름이 달라져 옛 음성이 엉뚱한 자리에 붙지 않는다(기본 팩으로 대체).
+ko/en 모두 `TEMPLATE_PARAMS`의 5개 template_id에 대해 `strong`, `light`, `short`를 둔다. `strong`의 자리표시자 집합은 `TEMPLATE_PARAMS`와 같아야 하고, `light`·`short`는 부분집합이면 된다. `variant="full"`은 메시지의 strength(strong/light)를 쓴다. 문장 조각의 key는 템플릿 ID·변형·자리표시자 순서·조각 순번으로 정해진다. 문구만 다듬으면 등록한 음성이 유지되고, 자리표시자 순서를 바꾸면 이름이 달라져 옛 음성이 엉뚱한 자리에 붙지 않는다(기본 팩으로 대체).
 
 - [ ] **Step 1: 실패하는 테스트**
 
@@ -476,7 +476,7 @@ def test_en(): assert read_number_en(0.31, decimals=2) == ["zero","point","three
 def test_render_ko_brake_early():
     m = Message("coach.brake_early", {"corner": 3, "loss_s": 0.31, "distance_m": 10}, Priority.COACHING, "strong", 0, 100)
     assert [p.text for p in Templates.load("ko").render(m)] == ["삼","번 코너, 브레이크 너무 일러.","영","점","삼","일","초 잃었어.","십","미터 더 들어가 봐."]
-    assert Templates.load("ko").render(m)[1].key == "tpl.coach.brake_early.strong.loss_s"
+    assert Templates.load("ko").render(m)[1].key == "tpl.coach.brake_early.strong.corner-loss_s-distance_m.1"
 def test_all_templates_have_all_variants():    # ko, en 각각 5개 id × 3개 변형, 자리표시자 ⊆/= TEMPLATE_PARAMS
 ```
 
