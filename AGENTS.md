@@ -43,5 +43,12 @@ fixtures/       개인정보를 지운 실제 주행 데이터(.npz)
 - 작업 1개 = 이슈 1개 = worktree 1개 = PR 1개.
 - worktree는 `.claude/worktrees/<주제>`에 `origin/main` 기준으로 만들고 `git branch --unset-upstream`을 실행한다.
 - 브랜치: `feat/…`, `fix/…`, `docs/…`, `chore/…`. 커밋 메시지: `feat: 한국어 요약` 형식.
-- 검사 통과 → 다른 에이전트의 교차 리뷰(Claude ↔ Codex) → PR. **머지는 사람이 한다.**
+- 역할: 사람 = 방향 결정·실주행 테스트·데이터 제공 / 리드(Claude 메인 세션) = 이슈·일정, 작업 배분, 설계 정합성 확인, 통합, 머지 / 구현 = Claude 서브에이전트 / 리뷰 = Codex.
+- 흐름: 검사 통과 → PR → 리뷰 → 지적 처리 → 지적이 없고 CI 녹색이면 리드가 머지하고 PR에 머지 근거를 남긴다.
+  - 리뷰는 **그 PR 브랜치의 worktree에서, 커밋되지 않은 변경이 없는 상태로** `git fetch origin && codex review --base origin/main`을 실행하고, 리뷰한 커밋 SHA를 적어 둔다.
+  - **PR head가 바뀌면(수정, main 병합 모두) 다시 리뷰**하고 새 SHA를 적는다.
+  - 머지 직전에 `git fetch origin`으로 PR 브랜치가 최신 `origin/main`을 포함하는지 확인한다. 뒤처졌으면 `origin/main`을 병합하고 CI와 리뷰를 다시 거친다.
+  - 머지는 `gh pr merge <번호> --merge --match-head-commit <리뷰한 SHA>`로 해서, 리뷰하지 않은 커밋이 머지되지 않게 한다.
+- **사람의 승인 없이 머지하지 않는 것:** `docs/design.md`의 방향 변경, 계획(`docs/plans/`)에서 벗어난 범위·인터페이스 변경, 계획에 없는 런타임 의존성, 라이선스·개인정보·보안 관련 변경, 사용자에게 보이는 동작의 결정.
+- 비판적 검토(`codex exec -s read-only`): 계약 확정, 통합 직전, 단계 종료, 설계 변경 때. 결과는 GitHub 이슈에 남긴다.
 - PR 본문에는 변경 요약만 쓴다. AI 생성 표기나 머지 경위는 쓰지 않는다.
