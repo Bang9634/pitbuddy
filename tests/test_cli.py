@@ -26,3 +26,14 @@ def test_help_on_cp1252_stdout_does_not_crash(monkeypatch: pytest.MonkeyPatch) -
     assert main([]) == 2
     stream.flush()
     assert b"usage: pitbuddy" in raw.getvalue()
+
+
+def test_bad_argument_on_cp1252_stderr_keeps_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = io.BytesIO()
+    stream = io.TextIOWrapper(raw, encoding="cp1252", errors="backslashreplace")
+    monkeypatch.setattr(sys, "stderr", stream)
+    with pytest.raises(SystemExit) as exc:
+        main(["테스트"])
+    assert exc.value.code == 2
+    stream.flush()
+    assert b"\\ud14c" in raw.getvalue()  # '테'가 ???로 사라지지 않고 이스케이프로 남는다
