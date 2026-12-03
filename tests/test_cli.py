@@ -1,4 +1,5 @@
 import io
+import subprocess
 import sys
 import wave
 from pathlib import Path
@@ -74,3 +75,20 @@ def test_voices_build_tts_error(
 def test_voices_without_subcommand(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["voices"]) == 2
     assert "build" in capsys.readouterr().out
+
+
+def test_voices_build_tool_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class FailingTTS:
+        def synth(self, text: str, out: Path, lang: str) -> None:
+            raise subprocess.CalledProcessError(
+                1, ["afconvert", "-f", "WAVE"], stderr="Error: unsupported file\n"
+            )
+
+    monkeypatch.setattr(voicepack, "system_tts", FailingTTS)
+    assert main(["voices", "build", "--lang", "ko", "--out", str(tmp_path)]) == 1
+    err = capsys.readouterr().err
+    assert "afconvert" in err
+    assert "Error: unsupported file" in err
+    assert "Traceback" not in err

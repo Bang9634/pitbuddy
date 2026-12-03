@@ -252,3 +252,77 @@ def test_real_windows_tts(tmp_path: Path, lang: str, text: str) -> None:
     system_tts().synth(text, out, lang)
     with wave.open(str(out), "rb") as w:
         assert w.getnframes() > SAMPLE_RATE // 10
+
+
+def _two_dirs(tmp_path: Path) -> tuple[Path, Path]:
+    custom, default = tmp_path / "custom", tmp_path / "default"
+    custom.mkdir()
+    default.mkdir()
+    write_wav(default / "num.삼.wav", np.full(10, 700))
+    return custom, default
+
+
+def _assert_falls_back(custom: Path, default: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="pitbuddy.speech.voicepack"):
+        audio = VoicePack([custom, default]).assemble([Piece("num.삼", "삼")])
+    assert audio is not None
+    assert audio.tolist() == [700] * 10
+    assert "num.삼" in caplog.text
+
+
+def test_truncated_clip_falls_back(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    custom, default = _two_dirs(tmp_path)
+    path = custom / "num.삼.wav"
+    write_wav(path, np.full(1000, 1000))  # 헤더는 1000프레임(2000바이트)이라고 적혀 있다
+    path.write_bytes(path.read_bytes()[:-500])
+    _assert_falls_back(custom, default, caplog)
+
+
+def test_empty_clip_falls_back(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    custom, default = _two_dirs(tmp_path)
+    write_wav(custom / "num.삼.wav", np.zeros(0))
+    _assert_falls_back(custom, default, caplog)
+
+
+@pytest.mark.parametrize("rate", [1, 7999, 192001])
+def test_bad_framerate_falls_back(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, rate: int
+) -> None:
+    custom, default = _two_dirs(tmp_path)
+    write_wav(custom / "num.삼.wav", np.full(10, 1000), rate=rate)
+    _assert_falls_back(custom, default, caplog)
+
+
+def test_too_long_clip_falls_back(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    custom, default = _two_dirs(tmp_path)
+    write_wav(custom / "num.삼.wav", np.zeros(8000 * 31), rate=8000)  # 31초 > 상한 30초
+    _assert_falls_back(custom, default, caplog)
+
+
+def test_clip_at_length_limit_is_read(tmp_path: Path) -> None:
+    write_wav(tmp_path / "num.삼.wav", np.zeros(8000 * 30), rate=8000)
+    audio = VoicePack([tmp_path]).assemble([Piece("num.삼", "삼")])
+    assert audio is not None
+    assert len(audio) == 30 * SAMPLE_RATE
+
+
+def test_scan_survives_entry_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    write_wav(tmp_path / "num.삼.wav", np.full(10, 500))
+    write_wav(tmp_path / "num.사.wav", np.full(10, 400))
+    original = Path.is_file
+
+    def is_file(self: Path) -> bool:
+        if self.name == "num.사.wav":
+            raise PermissionError("denied")
+        return original(self)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    with caplog.at_level(logging.WARNING, logger="pitbuddy.speech.voicepack"):
+        pack = VoicePack([tmp_path])
+    assert "num.사.wav" in caplog.text
+    audio = pack.assemble([Piece("num.삼", "삼")])
+    assert audio is not None
+    assert audio.tolist() == [500] * 10
+    assert pack.assemble([Piece("num.사", "사")]) is None

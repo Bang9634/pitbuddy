@@ -2,6 +2,7 @@
 
 import argparse
 import io
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, cast
@@ -39,6 +40,15 @@ def _voices(args: argparse.Namespace) -> int:
     try:
         tts = voicepack.system_tts()
         count = voicepack.build_voice_pack(Templates.load("ko" if lang == "ko" else "en"), out, tts)
+    except subprocess.CalledProcessError as e:
+        cmd = cast(object, e.cmd)
+        first = cast("list[object]", cmd)[0] if isinstance(cmd, list | tuple) else cmd
+        tool = Path(str(first)).name
+        detail = e.stderr.strip() if isinstance(e.stderr, str) else ""
+        print(f"음성 팩을 만들지 못함: {tool} 실패(종료 코드 {e.returncode})", file=sys.stderr)
+        if detail:
+            print(detail, file=sys.stderr)
+        return 1
     except (RuntimeError, OSError, ValueError) as e:
         print(f"음성 팩을 만들지 못함: {e}", file=sys.stderr)
         return 1

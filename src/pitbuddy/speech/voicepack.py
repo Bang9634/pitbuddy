@@ -25,6 +25,8 @@ from pitbuddy.speech.templates import Piece, Templates
 
 SAMPLE_RATE = 24000  # 모든 조각은 mono 16-bit 24kHz WAV로 정규화
 GAP_S = 0.05  # 조각 사이 무음
+MAX_CLIP_S = 30  # 조각 하나의 최대 길이. 넘으면 읽을 수 없는 파일로 본다(메모리 보호)
+MIN_RATE, MAX_RATE = 8000, 192000  # 받아들이는 샘플레이트 범위
 
 type Audio = npt.NDArray[np.int16]
 
@@ -38,16 +40,24 @@ def _nfc(text: str) -> str:
 def read_wav(path: Path) -> Audio:
     """정수 PCM WAV(8/16/24/32비트, 채널·샘플레이트 무관)를 SAMPLE_RATE 모노 int16으로 읽는다.
 
-    PCM이 아니거나 깨진 파일은 ValueError.
+    PCM이 아니거나, 잘렸거나, 비었거나, 샘플레이트가 MIN_RATE~MAX_RATE 밖이거나,
+    MAX_CLIP_S보다 긴 파일은 ValueError. 길이는 데이터를 읽기 전에 헤더로 확인한다.
     """
     try:
         with wave.open(str(path), "rb") as w:
             channels, width, rate = w.getnchannels(), w.getsampwidth(), w.getframerate()
-            raw = w.readframes(w.getnframes())
+            frames = w.getnframes()
+            if channels < 1 or not MIN_RATE <= rate <= MAX_RATE:
+                raise ValueError(f"{path.name}: 채널 {channels}, 샘플레이트 {rate}")
+            if frames == 0:
+                raise ValueError(f"{path.name}: 소리가 없음(0프레임)")
+            if frames / rate > MAX_CLIP_S:
+                raise ValueError(f"{path.name}: {frames / rate:.1f}초 (최대 {MAX_CLIP_S}초)")
+            raw = w.readframes(frames)
     except (wave.Error, EOFError) as e:
         raise ValueError(f"{path.name}: 정수 PCM WAV가 아님 ({e})") from e
-    if channels < 1 or rate < 1:
-        raise ValueError(f"{path.name}: 채널 {channels}, 샘플레이트 {rate}")
+    if len(raw) < frames * width * channels:
+        raise ValueError(f"{path.name}: 파일이 잘림({len(raw)}/{frames * width * channels}바이트)")
     if width == 1:
         data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float64) - 128) * 256
     elif width == 2:
@@ -96,7 +106,14 @@ class VoicePack:
             log.warning("음성 팩 폴더를 읽을 수 없음: %s (%s)", folder, e)
             return index
         for path in entries:
-            if path.suffix.lower() == ".wav" and path.is_file():
+            if path.suffix.lower() != ".wav":
+                continue
+            try:
+                is_file = path.is_file()
+            except OSError as e:  # 읽을 수 없는 링크 등. 이 파일만 건너뛴다
+                log.warning("음성 조각 파일을 확인할 수 없어 건너뜀: %s (%s)", path, e)
+                continue
+            if is_file:
                 index.setdefault(_nfc(path.stem), path)
         return index
 
@@ -195,12 +212,19 @@ class MacTTS:
         with tempfile.TemporaryDirectory() as tmp:
             aiff = Path(tmp) / "piece.aiff"
             # 글자는 표준 입력으로 넘긴다("-"로 시작하는 문장이 옵션으로 읽히지 않게).
-            subprocess.run(["say", "-v", voice, "-o", str(aiff)], input=text, text=True, check=True)
+            subprocess.run(
+                ["say", "-v", voice, "-o", str(aiff)],
+                input=text,
+                text=True,
+                check=True,
+                capture_output=True,
+            )
             subprocess.run(
                 ["afconvert", "-f", "WAVE", "-d", f"LEI16@{SAMPLE_RATE}", "-c", "1"]
                 + [str(aiff), str(out)],
                 check=True,
                 capture_output=True,
+                text=True,
             )
 
 
