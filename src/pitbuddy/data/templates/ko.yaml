@@ -1,0 +1,30 @@
+# 한국어 대사 템플릿. 자리표시자: {name} 또는 {name:native}(고유어: 세 랩, 스무 바퀴).
+# 숫자 읽는 법은 이름 접미사로 정해진다: _s = 소수 둘째 자리, 그 외 = 정수.
+# strong의 자리표시자는 messages.TEMPLATE_PARAMS와 같아야 하고, light·short는 그 부분집합.
+# 자리표시자 순서를 바꾸면 조각 이름이 바뀌어 등록한 음성이 기본 팩으로 돌아간다.
+# 문구만 고치면 이름은 그대로다. short는 1초 안팎으로.
+
+coach.brake_early:
+  strong: "{corner}번 코너, 브레이크 너무 일러. {loss_s}초 잃었어. {distance_m}미터 더 들어가 봐."
+  light: "{corner}번 코너, 브레이크 조금 일렀어. {distance_m}미터 늦춰 봐."
+  short: "{corner}번, 브레이크 {distance_m}미터 늦게."
+
+coach.brake_late:
+  strong: "{corner}번 코너, 브레이크 너무 늦어. {loss_s}초 잃었어. {distance_m}미터 일찍 밟아."
+  light: "{corner}번 코너, 브레이크 조금 늦었어. {distance_m}미터 당겨 봐."
+  short: "{corner}번, 브레이크 {distance_m}미터 일찍."
+
+coach.min_speed_low:
+  strong: "{corner}번 코너, 최저 속도가 낮아. {loss_s}초 잃었어. {speed_kmh}킬로 더 살려 봐."
+  light: "{corner}번 코너, 속도 조금 더 살려 봐. {speed_kmh}킬로."
+  short: "{corner}번, 속도 {speed_kmh}킬로 더."
+
+coach.throttle_late:
+  strong: "{corner}번 코너, 가속이 늦어. {loss_s}초 잃었어. 스로틀 {distance_m}미터 일찍 열어."
+  light: "{corner}번 코너, 스로틀 조금 늦었어. {distance_m}미터 일찍 열어 봐."
+  short: "{corner}번, 스로틀 {distance_m}미터 일찍."
+
+coach.time_loss:
+  strong: "{corner}번 코너에서 {loss_s}초 잃었어."
+  light: "{corner}번 코너, {loss_s}초 손해 봤어."
+  short: "{corner}번, {loss_s}초."
