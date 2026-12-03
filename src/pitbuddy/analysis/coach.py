@@ -124,6 +124,7 @@ class _Pending:
     ref_next: Lap | None
     late: list[tuple[CornerSpan, float]]  # (코너, 펼친 끝 위치)
     tracker: PositionTracker | None
+    report_only: bool = False  # 레퍼런스가 된 랩: 보고용 델타만 재고 메시지는 내지 않는다
 
 
 @dataclass
@@ -207,8 +208,10 @@ class Coach:
         awaiting = self._awaiting
         if awaiting is not None:
             pos = awaiting.tracker.update(frame.lap_dist_pct) if awaiting.tracker else None
-            if pos is not None and pos >= awaiting.line:
-                time = crossing_lap_time(awaiting.evaluation.lap, self._head)
+            # 출발선 전에 피트로 들어가면(카운터가 일찍 바뀐 뒤) 통과를 기다리며 정차 프레임을 쌓지
+            # 않고 여기서 판정한다(정상 통과가 없으므로 레퍼런스 후보가 아니다).
+            if (pos is not None and pos >= awaiting.line) or _is_pit(frame):
+                time = crossing_lap_time(awaiting.evaluation.lap, self._head, self._length)
                 out += self._decide(awaiting, time, frame, progress)
             return out
         pending = self._pending
@@ -227,6 +230,12 @@ class Coach:
         frame, progress = self._last
         out = self._settle(self._head, frame, progress)
         self._head = []
+        ref = self._reference
+        current = self._splitter.current
+        # seed 다음 랩이 끝나기 전에 녹화가 끝남: 지금까지의 다음 랩 프레임으로 끝 통과를 보간
+        seed_waiting = self._ref_time is None and ref is not None and not self.evaluations
+        if seed_waiting and ref is not None and current and current[0].lap == ref.number + 1:
+            self._ref_time = crossing_lap_time(ref, current, self._length)
         return out
 
     def _settle(self, head: Sequence[Frame], frame: Frame, progress: float) -> list[Message]:
@@ -234,9 +243,8 @@ class Coach:
         out: list[Message] = []
         if self._awaiting is not None:
             awaiting = self._awaiting
-            out += self._decide(
-                awaiting, crossing_lap_time(awaiting.evaluation.lap, head), frame, progress
-            )
+            time = crossing_lap_time(awaiting.evaluation.lap, head, self._length)
+            out += self._decide(awaiting, time, frame, progress)
         if self._pending is not None:
             out += self._resolve(head, frame, progress, final=True)
         self._head = []
@@ -275,7 +283,7 @@ class Coach:
         if self._follows_reference(lap):
             self._ref_next = lap
             if self._ref_time is None and ref is not None:  # seed: 다음 랩 샘플로 끝 통과를 안다
-                self._ref_time = crossing_lap_time(ref, lap.frames) or ref.lap_time
+                self._ref_time = crossing_lap_time(ref, lap.frames, self._length) or ref.lap_time
         evaluation = LapEvaluation(lap, ref.number if ref else None, [], [])
         self.evaluations.append(evaluation)
         if not lap.valid:
@@ -317,24 +325,51 @@ class Coach:
     def _decide(
         self, awaiting: _Awaiting, crossing: float | None, frame: Frame, progress: float
     ) -> list[Message]:
-        """랩타임이 정해졌다: 레퍼런스 판정, 일반 코너 평가, 늦게 끝나는 코너 대기 시작."""
+        """랩타임이 정해졌다: 레퍼런스 판정, 일반 코너 평가, 늦게 끝나는 코너 대기 시작.
+
+        crossing이 None이면(출발선 통과를 감싸지 못했거나 리셋·견인처럼 정상 통과가 아님) 마지막−첫
+        프레임을 랩타임으로 기록하되 레퍼런스 후보로 보지 않는다.
+        """
         self._awaiting = None
         evaluation, unrolled = awaiting.evaluation, awaiting.unrolled
         lap = evaluation.lap
-        time = crossing if crossing is not None else lap.lap_time  # 통과를 감싸지 못하면 대체
+        candidate = crossing is not None
+        time = crossing if crossing is not None else lap.lap_time
         evaluation.lap_time = time
         ref = self._reference
         if ref is None:
-            self._promote(evaluation, time, unrolled)
+            if candidate:
+                self._promote(evaluation, time, unrolled)
+            else:
+                self._records.append(_LapRecord())  # 비교할 레퍼런스가 없는 유효 랩
             return []
         evaluation.deltas.extend(self._ordinary_deltas(lap, ref, unrolled))
         ref_time = self._ref_time if self._ref_time is not None else ref.lap_time
-        if time < ref_time - REFERENCE_TIE_S:
+        if candidate and time < ref_time - REFERENCE_TIE_S:
+            ref_next = self._ref_next
             self._promote(evaluation, time, unrolled)
-            return []
+            # 메시지는 없지만 보고용으로 늦게 끝나는 코너 델타도 예전 레퍼런스와 비교해 붙인다
+            return self._await_late(evaluation, ref, ref_next, unrolled, frame, progress, True)
+        return self._await_late(evaluation, ref, self._ref_next, unrolled, frame, progress, False)
+
+    def _await_late(
+        self,
+        evaluation: LapEvaluation,
+        ref: Lap,
+        ref_next: Lap | None,
+        unrolled: Unrolled,
+        frame: Frame,
+        progress: float,
+        report_only: bool,
+    ) -> list[Message]:
+        """늦게 끝나는 코너의 평가를 기다린다(없으면 바로 고른다).
+
+        report_only면 델타만 붙이고 메시지를 내지 않는다.
+        """
+        lap = evaluation.lap
         late = [s for s in self._corners if _is_late(s)]
         if not late:
-            return self._select(evaluation, frame, progress)
+            return [] if report_only else self._select(evaluation, frame, progress)
         tracker: PositionTracker | None = None
         ends: list[tuple[CornerSpan, float]] = []
         for span in late:
@@ -343,7 +378,7 @@ class Coach:
                 continue  # 진입 바퀴를 모름: 이 코너는 평가하지 않는다
             tracker = tracker or found[0]
             ends.append((span, found[1]))
-        self._pending = _Pending(evaluation, ref, self._ref_next, ends, tracker)
+        self._pending = _Pending(evaluation, ref, ref_next, ends, tracker, report_only)
         # 이미 받은 다음 랩 프레임을 다시 따라가며 끝을 지난 코너를 평가한다.
         out: list[Message] = []
         for i, f in enumerate(self._head):
@@ -390,6 +425,8 @@ class Coach:
         if remaining:
             return []
         self._pending = None
+        if pending.report_only:
+            return []
         return self._select(pending.evaluation, frame, progress)
 
     def _late_delta(

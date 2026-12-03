@@ -114,3 +114,30 @@ def test_analyze_finish_at_end_of_file(tmp_path: Path, capsys: pytest.CaptureFix
     write_npz(path, synthetic_session(), frames)
     assert main(["analyze", str(path)]) == 0
     assert "coach.brake_early" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("shift", [-2, 2])
+def test_analyze_aligns_lap_counter(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], shift: int
+) -> None:
+    # 랩 카운터가 출발선과 2프레임 어긋난 파일도 어긋나지 않은 파일과 같은 보고를 낸다(LapAligner).
+    from dataclasses import replace
+
+    from tests.synthetic import synthetic_session_frames
+
+    laps: list[dict[str, Any]] = [{}, {}, {"brake_shift_m": {2: -12}}, {}]
+    frames = synthetic_session_frames(laps)
+    skewed = list(frames)
+    for i in [i for i in range(1, len(frames)) if frames[i].lap != frames[i - 1].lap]:
+        span = range(i + shift, i) if shift < 0 else range(i, i + shift)
+        lap = frames[i].lap if shift < 0 else frames[i - 1].lap
+        for k in span:
+            skewed[k] = replace(frames[k], lap=lap)
+    plain, bent = tmp_path / "plain.npz", tmp_path / "bent.npz"
+    write_npz(plain, synthetic_session(), frames)
+    write_npz(bent, synthetic_session(), skewed)
+    assert main(["analyze", str(plain)]) == 0
+    expected = capsys.readouterr().out
+    assert main(["analyze", str(bent)]) == 0
+    assert capsys.readouterr().out == expected
+    assert "coach.brake_early" in expected

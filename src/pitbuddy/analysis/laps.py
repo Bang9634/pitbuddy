@@ -76,6 +76,11 @@ class LapSplitter:
         self._last_incidents: int | None = None
         self._prev_lap: Lap | None = None
 
+    @property
+    def current(self) -> tuple[Frame, ...]:
+        """아직 끝나지 않은 지금 랩의 프레임(피트 정차는 줄인 것)."""
+        return tuple(self._frames)
+
     def feed(self, frame: Frame) -> Lap | None:
         done: Lap | None = None
         if self._frames and frame.lap != self._frames[0].lap:

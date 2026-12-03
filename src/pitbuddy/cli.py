@@ -134,6 +134,7 @@ def _analyze(args: argparse.Namespace) -> int:
     from pitbuddy.analysis.compare import crossing_lap_time
     from pitbuddy.analysis.corners import segment_corners
     from pitbuddy.analysis.laps import LapSplitter
+    from pitbuddy.telemetry.align import LapAligner
     from pitbuddy.telemetry.npz import NpzSource
     from pitbuddy.track import find_track_file
 
@@ -158,14 +159,16 @@ def _analyze(args: argparse.Namespace) -> int:
     )
     print("플레이어가 없으므로 고른 메시지는 모두 말한 것으로 본다(강도·반복 억제에 반영).")
     print("* = 브레이크를 창 시작 전부터 밟고 있어 거리 조언에 쓰지 않음")
-    # TODO(T10): telemetry.align.LapAligner가 들어오면 프레임을 그것으로 정렬한 뒤 넣는다.
+    # 랩 카운터와 위치 감싸기의 어긋남을 먼저 고친다(엔진과 같다). 트랙 길이는 견인 판정에 쓴다.
+    aligner = LapAligner(track_length_m=length)
     splitter = LapSplitter()
     coach: Coach | None = None
     seed: Lap | None = None
     corner_note = ""
     corners: list[CornerSpan] = []
     last: Frame | None = None
-    for frame in source.frames():
+    for raw in source.frames():
+        frame = aligner.align(raw)
         last = frame
         if coach is not None:
             for m in coach.feed(frame):
@@ -174,8 +177,10 @@ def _analyze(args: argparse.Namespace) -> int:
         lap = splitter.feed(frame)
         if lap is None:
             continue
-        if not lap.valid:
-            print(_lap_line(lap))
+        if not lap.valid or frame.lap != lap.number + 1:  # 리셋으로 끊긴 랩은 seed가 아니다
+            print(
+                _lap_line(lap, note="" if not lap.valid else "  (출발선을 정상적으로 지나지 않음)")
+            )
             continue
         seed = lap
         if track is not None:
@@ -191,7 +196,10 @@ def _analyze(args: argparse.Namespace) -> int:
     if coach is not None and seed is not None:
         # seed 랩타임도 출발선 통과 보간으로(다음 랩이 이어져 있으면)
         following = next((e.lap for e in coach.evaluations if e.lap.lead_in is seed.frames), None)
-        seed_time = crossing_lap_time(seed, following.frames) if following is not None else None
+        if following is not None:
+            seed_time = crossing_lap_time(seed, following.frames, length)
+        else:  # 다음 랩이 끝나기 전에 파일이 끝남: Coach가 지금까지의 다음 랩 샘플로 보간한 값
+            seed_time = coach.reference_time if coach.reference is seed else None
         print(_lap_line(seed, seed_time, "  → 레퍼런스(첫 유효 랩)"))
         print("\n".join(_corner_lines(corners, corner_note)))
         for e in coach.evaluations:

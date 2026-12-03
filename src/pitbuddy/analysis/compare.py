@@ -478,14 +478,33 @@ def compare_laps(
 
 
 _CROSSING_CONTEXT = 30  # 시작 통과를 찾을 때 볼 lead_in 꼬리 샘플 수(랩 카운터 어긋남 대비)
+MAX_CROSSING_SPEED_MPS = 150.0  # 통과를 감싼 두 샘플 사이 이동이 이보다 빠르면 순간이동(리셋·견인)
+_MIN_STEP_M = 5.0
 
 
-def crossing_lap_time(lap: Lap, next_head: Sequence[Frame]) -> float | None:
+def _normal_crossing(track: _Track, i: int, length: float) -> bool:
+    """샘플 i-1 → i가 정상 주행으로 출발선을 지난 것인지(랩 카운터 0·+1, 물리적으로 가능한 이동)."""
+    if i <= 0:
+        return True  # 첫 샘플이 정확히 출발선 위
+    a, b = track.frames[i - 1], track.frames[i]
+    if b.lap - a.lap not in (0, 1):
+        return False
+    travel = (track.pos[i] - track.pos[i - 1]) * length
+    return travel <= max(
+        MAX_CROSSING_SPEED_MPS * max(b.session_time - a.session_time, 0.0), _MIN_STEP_M
+    )
+
+
+def crossing_lap_time(
+    lap: Lap, next_head: Sequence[Frame], track_length_m: float | None = None
+) -> float | None:
     """보간한 출발선 통과 시각으로 잰 랩타임 = 끝 통과 − 시작 통과.
 
     각 통과 시각은 펼친 위치가 바퀴 경계를 넘는 두 샘플 사이에서 선형 보간한다(lead_in 꼬리와
     next_head 머리 사용). 샘플 위상과 관계없이 같은 주행이면 같은 값이 나온다. 시작이나 끝 통과를
-    샘플이 감싸지 못하면 None.
+    샘플이 감싸지 못하면 None. track_length_m을 주면 통과를 감싼 두 샘플이 정상 주행이 아닐 때
+    (리셋·견인: 랩 카운터가 줄거나 2 이상 늘거나, 한 틱 이동이 MAX_CROSSING_SPEED_MPS보다 빠름)도
+    None — 그 랩은 출발선을 정상적으로 지나지 않았다.
     """
     tail, head = lap.lead_in[-_CROSSING_CONTEXT:], tuple(next_head)
     samples = tail + lap.frames + head
@@ -498,6 +517,10 @@ def crossing_lap_time(lap: Lap, next_head: Sequence[Frame]) -> float | None:
     i0 = _first_at_or_after(track, float(turn))
     i1 = _first_at_or_after(track, float(turn + 1))
     if i0 is None or i1 is None:
+        return None
+    if track_length_m is not None and not (
+        _normal_crossing(track, i0, track_length_m) and _normal_crossing(track, i1, track_length_m)
+    ):
         return None
     return _value_at(track, i1, float(turn + 1), _time) - _value_at(track, i0, float(turn), _time)
 
