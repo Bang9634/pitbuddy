@@ -1,0 +1,32 @@
+# English radio lines. Placeholders: {name} (or {name:native}, which English ignores).
+# Number precision comes from the name suffix: _s = two decimals, anything else = integer.
+# strong must use exactly the params in messages.TEMPLATE_PARAMS; light and short may use a subset.
+# Reordering placeholders renames the clips (custom voices fall back to the default pack);
+# rewording keeps the names. Keep short lines around one second.
+# Avoid text that starts with punctuation or two placeholders in a row: each text between
+# placeholders becomes its own clip.
+
+coach.brake_early:
+  strong: "Turn {corner} braking too early. {loss_s} seconds lost. Brake {distance_m} meters later."
+  light: "Turn {corner} braking a bit early. Try {distance_m} meters later."
+  short: "Turn {corner} brake {distance_m} meters later."
+
+coach.brake_late:
+  strong: "Turn {corner} braking too late. {loss_s} seconds lost. Brake {distance_m} meters earlier."
+  light: "Turn {corner} braking a bit late. Try {distance_m} meters earlier."
+  short: "Turn {corner} brake {distance_m} meters earlier."
+
+coach.min_speed_low:
+  strong: "Turn {corner} minimum speed too low. {loss_s} seconds lost. Carry {speed_kmh} more kph."
+  light: "Turn {corner} carry a bit more speed. {speed_kmh} kph."
+  short: "Turn {corner} carry {speed_kmh} more kph."
+
+coach.throttle_late:
+  strong: "Turn {corner} late on the throttle. {loss_s} seconds lost. Pick it up {distance_m} meters earlier."
+  light: "Turn {corner} throttle a bit late. Try {distance_m} meters earlier."
+  short: "Turn {corner} throttle {distance_m} meters earlier."
+
+coach.time_loss:
+  strong: "Lost {loss_s} seconds in turn {corner}."
+  light: "{loss_s} lost in turn {corner}."
+  short: "{loss_s} in turn {corner}."
