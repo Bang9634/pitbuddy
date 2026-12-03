@@ -103,7 +103,7 @@ def test_version_flag(capsys):
   `uv run ruff check .` / `uv run ruff format --check .` / `uv run pyright` / `uv run pytest`
 - [ ] **Step 6: 지침 작성**
   - `CLAUDE.md`: `@AGENTS.md` 한 줄.
-  - `AGENTS.md`(한 화면): 목적 한 줄과 `docs/design.md` 링크, Step 5의 명령(실제로 돌려 본 것만), 폴더 구조(위 파일 구조 요약), 규칙(Global Constraints 요약, 작업 1개=이슈 1개=worktree 1개=PR 1개, worktree 위치 `.claude/worktrees/<주제>`, 교차 리뷰 통과 후 PR까지만 올리고 머지는 사용자가 함, 테스트 없는 동작 변경 금지, 문서와 코드 정합성).
+  - `AGENTS.md`(한 화면): 목적 한 줄과 `docs/design.md` 링크, Step 5의 명령(실제로 돌려 본 것만), 폴더 구조(위 파일 구조 요약), 규칙(Global Constraints 요약, 작업 1개=이슈 1개=worktree 1개=PR 1개, worktree 위치 `.claude/worktrees/<주제>`, 리뷰·머지 규칙, 테스트 없는 동작 변경 금지, 문서와 코드 정합성).
 - [ ] **Step 7: Commit** — `chore: 프로젝트 초기화와 CI, 에이전트 지침 추가`. PR을 올려 CI가 두 OS에서 녹색인지 확인한다.
 
 ---
