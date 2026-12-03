@@ -1,4 +1,9 @@
-"""fixture·녹화용 .npz 형식. Frame 필드별 배열 + 세션 정보 JSON."""
+"""fixture·녹화용 .npz 형식.
+
+Frame 필드별 배열 + 세션 정보 JSON. 선택 필드는 값이 전부 없으면 열을 생략하고,
+일부만 없으면 값 배열과 `__mask__<필드>`(True = 값 있음)를 함께 저장한다.
+읽을 때 파일에 없는 열은 None이 된다(이후 버전에서 추가된 채널 포함).
+"""
 
 import json
 from collections.abc import Iterable, Iterator
@@ -12,6 +17,7 @@ from pitbuddy.telemetry.frame import Frame, SessionInfo
 
 _OPTIONAL = ("track_surface", "incidents", "car_left_right")
 _FORMAT_VERSION = 1
+_MASK = "__mask__"
 
 
 def write_npz(path: Path, session: SessionInfo, frames: Iterable[Frame]) -> None:
@@ -24,11 +30,13 @@ def write_npz(path: Path, session: SessionInfo, frames: Iterable[Frame]) -> None
             if not any(present):
                 continue
             if not all(present):
-                raise ValueError(f"{f.name}: 일부 프레임만 값이 있음 (전부 있거나 전부 없어야 함)")
+                columns[_MASK + f.name] = np.asarray(present)
+                values = [0 if v is None else v for v in values]
         columns[f.name] = np.asarray(values)
     meta = {"version": _FORMAT_VERSION, "session": asdict(session)}
     columns["__meta__"] = np.asarray(json.dumps(meta))
-    np.savez_compressed(path, allow_pickle=False, **columns)
+    with path.open("wb") as fh:  # 경로를 그대로 쓴다(numpy가 .npz를 덧붙이지 않게)
+        np.savez_compressed(fh, allow_pickle=False, **columns)
 
 
 class NpzSource:
@@ -41,6 +49,7 @@ class NpzSource:
             self._columns: dict[str, np.ndarray[Any, Any]] = {
                 k: data[k] for k in data.files if k != "__meta__"
             }
+        self._n = len(self._columns["session_time"])
 
     @property
     def session(self) -> SessionInfo:
@@ -52,5 +61,12 @@ class NpzSource:
 
     def frames(self) -> Iterator[Frame]:
         names = [f.name for f in fields(Frame) if f.name in self._columns]
-        for i in range(len(self._columns["session_time"])):
-            yield Frame(**{name: self._columns[name][i].item() for name in names})
+        masks = {name: self._columns.get(_MASK + name) for name in names}
+        for i in range(self._n):
+            kwargs: dict[str, Any] = {}
+            for name in names:
+                mask = masks[name]
+                kwargs[name] = (
+                    None if mask is not None and not mask[i] else self._columns[name][i].item()
+                )
+            yield Frame(**kwargs)

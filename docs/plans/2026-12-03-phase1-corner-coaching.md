@@ -162,23 +162,31 @@ class Message:
     priority: Priority
     strength: Literal["light", "strong"]
     created_at: float                 # session_time
-    expires_at: float                 # session_time
+    expires_at: float                 # session_time (안전장치)
     corner_start_pct: float | None = None  # 이 코너 진입 전 구간에서만 말함
+    target_lap: int | None = None          # 이 랩의 그 코너 진입 전까지만 유효
+# TEMPLATE_PARAMS: 템플릿 ID → 필수 파라미터 집합. Message 생성 시 검증(빠짐·초과 모두 ValueError).
+#   coach.brake_early / brake_late / throttle_late: corner, loss_s, distance_m
+#   coach.min_speed_low: corner, loss_s, speed_kmh      coach.time_loss: corner, loss_s
+#   값은 모두 0 이상. distance_m은 "말할 조언 거리"(관측 차이 아님, 상한 적용 후).
 
 # geometry.py
 @dataclass(frozen=True)
-class CornerSpan: number: int; start_pct: float; end_pct: float   # end<start 이면 S/F를 가로지름
+class CornerSpan: number: int; start_pct: float; end_pct: float   # 반개구간 [start, end). end<start 이면 S/F를 가로지름
 @dataclass(frozen=True)
 class SpeakZone: start_pct: float; end_pct: float
-def pct_in_span(pct: float, start: float, end: float) -> bool      # S/F 감싸기 처리
+def pct_in_span(pct: float, start: float, end: float) -> bool      # [start, end), S/F 감싸기, 1.0≡0.0
 def pct_distance(from_pct: float, to_pct: float) -> float          # 앞으로 진행 방향 거리(0..1), 감싸기 처리
 
 # tests/synthetic.py — 합성 트랙(길이 3000m, 코너 3개)
-CORNERS = [(0.20, 0.30), (0.50, 0.60), (0.80, 0.88)]   # (시작 pct, 끝 pct)
+@dataclass(frozen=True)
+class SyntheticCorner: start_pct: float; end_pct: float; apex_kmh: float
+CORNERS = [SyntheticCorner(0.20, 0.30, 90), SyntheticCorner(0.50, 0.60, 120), SyntheticCorner(0.80, 0.88, 150)]
 def synthetic_session() -> SessionInfo   # track_id=999999
 def synthetic_lap(lap: int, t0: float, *, brake_shift_m: dict[int, float] | None = None,
                   min_speed_delta_kmh: dict[int, float] | None = None,
-                  off_track: bool = False, pit: bool = False) -> list[Frame]
+                  off_track: bool = False, pit: bool = False,
+                  corners: Sequence[SyntheticCorner] | None = None) -> list[Frame]   # corners로 S/F 코너·코너 없는 트랙
 def synthetic_session_frames(laps: list[dict]) -> list[Frame]  # 각 dict는 synthetic_lap 키워드
 ```
 
@@ -210,7 +218,8 @@ def test_telemetry_imports_nothing_else():
 ```
 
 - [ ] **Step 2: 실패 확인** — `uv run pytest tests/test_npz.py tests/test_geometry.py tests/test_boundaries.py -v`
-- [ ] **Step 3: 구현** — npz는 Frame 필드별 배열 + `session` JSON 문자열. `None` 열은 저장하지 않고 읽을 때 `None`.
+- [ ] **Step 3: 구현** — npz는 Frame 필드별 배열 + `session` JSON 문자열. 선택 필드가 전부 `None`이면 열 생략, 일부만 `None`이면 값 + `__mask__<필드>`. 주어진 경로에 그대로 쓴다.
+- 소스 계약(`TelemetrySource` docstring): `frames()` 한 번 = 세션 하나(세션이 바뀌면 스트림 종료), `session`은 첫 프레임 전에 준비, `session_time` 순증가·중복 없음.
 - [ ] **Step 4: 통과 확인** 후 **Commit** `feat: 텔레메트리·메시지 계약과 npz 형식 추가`
 
 ---
@@ -231,12 +240,13 @@ class Lap:
     lap_time: float              # 마지막 프레임 - 첫 프레임 session_time
     valid: bool
     invalid_reason: str | None   # "first", "pit", "off_track", "incident", "incomplete", "lap_jump"
+    lead_in: tuple[Frame, ...]   # 직전 랩의 마지막 400m 프레임(첫 랩이면 빈 튜플). 출발선 근처 코너 비교용
 
 class LapSplitter:
     def feed(self, frame: Frame) -> Lap | None   # 랩이 끝나는 프레임에서 완성된 Lap 반환
 ```
 
-무효 규칙(순서대로 첫 사유 기록): 소스의 첫 랩 → `first` / `on_pit_road`가 한 번이라도 True → `pit` / `track_surface == 0` → `off_track` / `incidents` 증가 → `incident` / 랩 커버리지(`lap_dist_pct` 최댓값−최솟값) < 0.97 → `incomplete` / 직전 랩 번호+1이 아님 → `lap_jump`. `track_surface`나 `incidents`가 `None`이면 그 규칙만 건너뛴다.
+무효 규칙(순서대로 첫 사유 기록): 소스의 첫 랩 → `first` / `on_pit_road`가 한 번이라도 True 또는 `track_surface`가 -1·1·2 → `pit` / `track_surface == 0` → `off_track` / `incidents` 증가 → `incident` / 랩 커버리지(`lap_dist_pct` 최댓값−최솟값) < 0.97 → `incomplete` / 직전 랩 번호+1이 아님 → `lap_jump`. `track_surface`나 `incidents`가 `None`이면 그 규칙만 건너뛴다.
 
 - [ ] **Step 1: 실패하는 테스트** (합성 데이터 사용)
 
@@ -246,6 +256,8 @@ def test_off_track_lap_invalid():              # off_track=True 랩 → "off_tra
 def test_pit_lap_invalid():                    # pit=True → "pit"
 def test_missing_surface_skips_rule():         # track_surface=None 프레임 → valid
 def test_lap_jump_invalid_then_recovers():     # 랩 번호 2→4 → 4는 "lap_jump", 5는 valid
+def test_not_in_world_is_pit():                # track_surface=-1 프레임 → "pit"
+def test_lead_in_is_previous_lap_tail():       # 두 번째 랩의 lead_in 길이 ≈ 400m, 첫 랩은 ()
 ```
 
 - [ ] **Step 2~4:** 실패 확인 → 구현 → `uv run pytest tests/test_laps.py -v` 통과
@@ -273,7 +285,10 @@ def load_track_file(path: Path) -> TrackFile
 def find_track_file(session: SessionInfo, dirs: list[Path]) -> TrackFile | None   # track_id+config 일치
 ```
 
-`segment_corners` 알고리즘: 속도를 1m 간격으로 재표본화하고 15m 이동평균 → `scipy.signal.find_peaks(-speed, prominence=8/3.6)`로 극소점 → 각 극소점의 코너는 직전 속도 극대점부터 다음 속도 극대점까지. 번호는 lap_dist 순서대로 1부터. 극소점이 없으면 빈 리스트.
+`segment_corners` 알고리즘: 속도를 1m 간격으로 재표본화하고 15m 이동평균 → `scipy.signal.find_peaks(-speed, prominence=8/3.6)`로 극소점. 각 극소점에서 **실제 진입·탈출 지점**으로 경계를 잡는다(속도 극대점은 탐색 한계로만 쓴다):
+- 시작 = 극소점 이전(직전 극대점까지) 마지막으로 `brake >= 0.10`이 시작된 지점. 브레이크가 없으면 속도가 직전 극대점보다 3% 떨어지기 시작한 지점.
+- 끝 = 극소점 이후 `throttle >= 0.98`이 된 첫 지점.
+- 인접 코너가 겹치면 두 극소점의 중간에서 자른다. 번호는 lap_dist 순서대로 1부터, 출발선에 걸친 코너는 `end < start`. 극소점이 없으면 빈 리스트.
 
 `derive_speak_zones`: 코너 구간 밖에서 `throttle >= 0.98`이고 `brake == 0`이 연속 2.0초 이상인 구간. 트랙 파일이 있으면 파일 값이 우선한다(엔진에서 처리, T10).
 
@@ -292,7 +307,8 @@ speak_zones:
 - [ ] **Step 1: 실패하는 테스트**
 
 ```python
-def test_segments_three_synthetic_corners():   # 3개, 각 극소점이 CORNERS 구간 안
+def test_segments_three_synthetic_corners():   # 3개, 각 시작이 합성 브레이크 시작 ±5m, 극소점이 구간 안
+def test_corners_leave_straights():            # 합성 랩에서 derive_speak_zones 결과가 3개 이상, 코너와 겹침 없음
 def test_straight_only_lap_has_no_corners():   # 코너 없는 합성 랩(오벌 흉내) → []
 def test_speak_zones_avoid_corners():          # 모든 zone이 어떤 코너와도 겹치지 않음
 def test_corner_across_sf_line():              # 출발선에 걸친 코너(시작 0.97, 끝 0.03)를 가진 합성 랩 → 하나의 CornerSpan(end<start)
@@ -315,21 +331,24 @@ def test_find_track_file_by_id(tmp_path):      # 위 YAML 저장 → 찾음 / �
 ```python
 @dataclass(frozen=True)
 class CornerMetrics:
-    brake_dist: float | None     # 구간 안 첫 brake>=0.10 지점의 lap_dist(m)
+    # 모든 거리는 코너 시작 기준으로 펼친 미터(음수 = 코너 시작 전). 출발선을 넘어도 연속.
+    brake_m: float | None        # 탐색 창 [start-150m, 최저속 지점]에서 첫 brake>=0.10
     min_speed: float             # m/s
-    throttle_dist: float | None  # 최저속 이후 첫 throttle>=0.90 지점(m)
-    time_in_span: float          # 구간 경계 시각을 lap_dist로 선형 보간해 계산(s)
+    throttle_m: float | None     # 최저속 이후 첫 throttle>=0.90
+    time_in_window: float        # 창 [start-150m, end] 통과 시간, 경계 시각은 보간(s)
 
 @dataclass(frozen=True)
 class CornerDelta:
     corner: int
     brake_m: float | None        # lap - ref. 음수 = 일찍 밟음
-    min_speed_kmh: float         # lap - ref
+    min_speed: float             # lap - ref (m/s). km/h 변환은 메시지 만들 때만
     throttle_m: float | None     # lap - ref. 양수 = 늦게 밟음
     loss_s: float                # lap - ref. 양수 = 잃음
 
-def measure_corner(lap: Lap, span: CornerSpan, track_length_m: float) -> CornerMetrics
+def measure_corner(lap: Lap, span: CornerSpan, track_length_m: float) -> CornerMetrics | None
+    # 창의 샘플이 없으면(lead_in 부족 등) None
 def compare_laps(lap: Lap, ref: Lap, corners: list[CornerSpan], track_length_m: float) -> list[CornerDelta]
+    # 어느 한쪽이 None인 코너는 결과에서 뺀다
 ```
 
 - [ ] **Step 1: 실패하는 테스트**
@@ -340,8 +359,9 @@ def test_brake_early_detected():
     d = compare_laps(lap, ref, corners, 3000)[1]
     assert d.corner == 2 and d.brake_m == pytest.approx(-12, abs=2) and d.loss_s > 0.05
 def test_identical_laps_zero_delta():          # 모든 loss_s ≈ 0 (abs 0.005)
-def test_min_speed_delta():                    # min_speed_delta_kmh={3: -5} → min_speed_kmh ≈ -5 (abs 1)
+def test_min_speed_delta():                    # min_speed_delta_kmh={3: -5} → min_speed*3.6 ≈ -5 (abs 1)
 def test_no_brake_corner_returns_none():       # 브레이크 없는 구간 → brake_m is None
+def test_corner_across_sf_uses_lead_in():      # 출발선 코너 + brake_shift -12 → brake_m ≈ -12 (abs 2), 한 바퀴 차이 아님
 ```
 
 - [ ] **Step 2~4:** 실패 확인 → 구현 → 통과
@@ -370,11 +390,11 @@ class Coach:
 1. 무효 랩 → `[]`. 레퍼런스 없음 → 이 랩이 레퍼런스가 되고 `[]`.
 2. 이 랩이 레퍼런스보다 빠르면 → 레퍼런스 교체, `[]` (칭찬 여부는 미정).
 3. `loss_s >= 0.05`인 코너만 후보. 각 후보의 유형:
-   `brake_m <= -5` → `coach.brake_early` / `brake_m >= 5` → `coach.brake_late` / `min_speed_kmh <= -3` → `coach.min_speed_low` / `throttle_m >= 10` → `coach.throttle_late` / 그 외 → `coach.time_loss`
+   `brake_m <= -5` → `coach.brake_early` / `brake_m >= 5` → `coach.brake_late` / `min_speed*3.6 <= -3` → `coach.min_speed_low` / `throttle_m >= 10` → `coach.throttle_late` / 그 외 → `coach.time_loss`
 4. 강도: 같은 (코너, 유형)이 최근 유효 랩 3개 중 2개 이상(이번 포함)이면 `strong`, 아니면 `light`.
 5. 반복 억제: 같은 (코너, 유형)을 직전 2개 유효 랩에서 연속으로 말했다면 이번엔 건너뛴다.
 6. `loss_s` 큰 순으로 `max_per_lap`개.
-7. params: `corner`, `loss_s`(round 2), `distance_m`(brake: `min(abs(brake_m), MAX_BRAKE_ADVICE_M)` round 0, int), `speed_kmh`(abs, int). `priority=COACHING`, `expires_at = created_at + 2 * lap_time`, `corner_start_pct = span.start_pct`.
+7. params는 `TEMPLATE_PARAMS`를 따른다: `corner`, `loss_s`(round 2), `distance_m`(brake: `min(round(abs(brake_m)), MAX_BRAKE_ADVICE_M)`, throttle: `round(throttle_m)`), `speed_kmh`(`round(abs(min_speed)*3.6)`). `priority=COACHING`, `target_lap = lap.number + 1`, `corner_start_pct = span.start_pct`, `expires_at = created_at + 1.5 * lap.lap_time`(안전장치).
 
 `pitbuddy analyze <file.npz|file.ibt> [--track-dir DIR]`: 랩마다 한 줄(번호, 랩타임, valid/사유)과 유효 랩의 코너별 델타 표, 그리고 그 랩에서 선택된 메시지의 template_id와 params를 출력. `.ibt` 지원은 T11 이후 활성화(그 전엔 "ibt 미지원" 오류 코드 2).
 
@@ -412,9 +432,13 @@ def read_number_en(value: float, *, decimals: int = 0) -> list[str]
 class Templates:
     @classmethod
     def load(cls, lang: Literal["ko", "en"], path: Path | None = None) -> "Templates"
-    def render(self, msg: Message, variant: Literal["full", "short"] = "full") -> list[str]
-    # 반환: 재생할 조각 목록. 문장 조각은 그대로, 숫자는 단어별 조각.
-    def has_short(self, template_id: str) -> bool
+    def render(self, msg: Message, variant: Literal["full", "short"] = "full") -> list[Piece]
+    def all_pieces(self) -> list[Piece]   # 음성 팩을 만들 때 필요한 모든 조각(문장 + 숫자 단어)
+
+@dataclass(frozen=True)
+class Piece:
+    key: str    # 음성 파일 이름(확장자 제외). 문장: "tpl.<template_id>.<strong|light|short>.<순번>", 숫자: "num.<단어>"
+    text: str   # TTS에 넣을 글자
 ```
 
 읽기 규칙:
@@ -432,7 +456,7 @@ coach.brake_early:
   short: "{corner}번, 브레이크 {distance_m}미터 늦게."
 ```
 
-ko/en 모두 T6의 5개 template_id에 대해 `strong`, `light`, `short`를 둔다. `render`의 문장 조각은 공백 정리된 리터럴 그대로(예: `"번 코너, 브레이크 너무 일러."`).
+ko/en 모두 `TEMPLATE_PARAMS`의 5개 template_id에 대해 `strong`, `light`, `short`를 두고, 각 변형의 자리표시자 집합이 `TEMPLATE_PARAMS`와 같아야 한다(`short`는 부분집합 허용). `variant="full"`은 메시지의 strength(strong/light)를 쓴다. 문장 조각의 key는 템플릿 ID·변형·순번으로 정해지므로 문장 텍스트를 고쳐도 사용자가 등록한 음성 파일 이름은 그대로다.
 
 - [ ] **Step 1: 실패하는 테스트**
 
@@ -444,8 +468,9 @@ def test_ko_native(): assert read_number_ko(3, style="native") == ["세"]; asser
 def test_en(): assert read_number_en(0.31, decimals=2) == ["zero","point","three","one"]
 def test_render_ko_brake_early():
     m = Message("coach.brake_early", {"corner": 3, "loss_s": 0.31, "distance_m": 10}, Priority.COACHING, "strong", 0, 100)
-    assert Templates.load("ko").render(m) == ["삼","번 코너, 브레이크 너무 일러.","영","점","삼","일","초 잃었어.","십","미터 더 들어가 봐."]
-def test_all_templates_have_all_variants():    # ko, en 각각 5개 id × 3개 변형
+    assert [p.text for p in Templates.load("ko").render(m)] == ["삼","번 코너, 브레이크 너무 일러.","영","점","삼","일","초 잃었어.","십","미터 더 들어가 봐."]
+    assert Templates.load("ko").render(m)[1].key == "tpl.coach.brake_early.strong.0"
+def test_all_templates_have_all_variants():    # ko, en 각각 5개 id × 3개 변형, 자리표시자 ⊆/= TEMPLATE_PARAMS
 ```
 
 - [ ] **Step 2~4:** 실패 확인 → 구현 → 통과
@@ -465,11 +490,10 @@ def test_all_templates_have_all_variants():    # ko, en 각각 5개 id × 3개 �
 SAMPLE_RATE = 24000   # 모든 조각은 mono 16-bit 24kHz WAV로 정규화
 GAP_S = 0.05          # 조각 사이 무음
 
-def clip_key(text: str) -> str          # 파일명: 공백→_, 파일 시스템 금지 문자 제거, 너무 길면 sha1 앞 12자
-class VoicePack:
+class VoicePack:   # 파일: <폴더>/<Piece.key>.wav
     def __init__(self, dirs: list[Path]) -> None   # 앞 폴더 우선(사용자 커스텀 → 기본)
-    def assemble(self, pieces: list[str]) -> np.ndarray | None   # 하나라도 없으면 None + 경고 로그
-    def duration(self, pieces: list[str]) -> float | None
+    def assemble(self, pieces: list[Piece]) -> np.ndarray | None   # 하나라도 없으면 None + 경고 로그
+    def duration(self, pieces: list[Piece]) -> float | None
 
 class SystemTTS(Protocol):
     def synth(self, text: str, out: Path, lang: str) -> None
@@ -477,7 +501,7 @@ def system_tts() -> SystemTTS   # macOS: `say -v Yuna|Samantha -o x.aiff` 후 �
 def build_voice_pack(templates: Templates, out_dir: Path, tts: SystemTTS) -> int  # 모든 조각 생성, 개수 반환
 ```
 
-`pitbuddy voices build --lang ko --out DIR`: 모든 템플릿의 문장 조각 + 숫자 단어 조각 전체를 생성. 사용자 커스텀은 `clip_key` 이름의 WAV를 다른 폴더에 넣고 그 폴더를 앞에 두면 된다.
+`pitbuddy voices build --lang ko --out DIR`: `Templates.all_pieces()` 전체를 생성. 사용자 커스텀은 같은 key 이름의 WAV를 다른 폴더에 넣고 그 폴더를 앞에 두면 된다(문장·숫자 모두 덮어쓰기 가능).
 
 - [ ] **Step 1: 실패하는 테스트** (TTS는 가짜 구현: 글자 수 × 0.1초 길이의 무음 WAV를 쓰는 `FakeTTS`)
 
@@ -486,7 +510,7 @@ def test_build_then_assemble(tmp_path):        # build 후 render 결과 assembl
 def test_custom_dir_overrides(tmp_path):       # 같은 key가 앞 폴더에 있으면 그 파일 사용
 def test_missing_clip_falls_back(tmp_path):    # 앞 폴더에 없으면 뒤 폴더 것
 def test_missing_everywhere_returns_none(tmp_path, caplog):  # None, 경고 로그, 예외 없음
-def test_clip_key_safe():                      # clip_key('번 코너, 브레이크?') 에 / \ : * ? " < > | 없음
+def test_all_keys_are_safe_filenames():        # all_pieces()의 key에 / \ : * ? " < > | 공백 없음
 ```
 
 - [ ] **Step 2~4:** 실패 확인 → 구현 → 통과. 실제 `say`/PowerShell 호출 테스트는 `@pytest.mark.skipif`로 해당 OS에서만.
@@ -515,19 +539,22 @@ class Scheduler:
 
 규칙:
 1. `busy`(재생 중)면 None. 현재 위치가 어떤 zone 안도 아니면 None.
-2. 남은 zone 시간 = (zone 끝까지 남은 거리 m) / max(speed, 10 m/s).
-3. 만료(`frame.session_time > expires_at`) 메시지 제거.
-4. 후보: 우선순위 → 생성 순. `corner_start_pct`가 있는 메시지는 **그 코너 시작 전 가장 가까운 zone 2개** 안에서만 후보.
-5. full 길이 ≤ 남은 시간이면 full, 아니면 short 길이 ≤ 남은 시간이면 short, 둘 다 안 되면 이번엔 건너뜀(대기열 유지).
+2. 허용 시간 = 0.8 × (zone 끝까지 남은 거리 m) / max(speed, 10 m/s) − 0.3초 (가속과 출력 지연 여유).
+3. 버림: `session_time > expires_at`, 또는 `target_lap`이 있고 (`frame.lap > target_lap`, 또는 `frame.lap == target_lap`이고 현재 위치가 그 코너 시작을 지남).
+4. 후보: 우선순위 → 생성 순. `target_lap`이 있으면 `frame.lap == target_lap`일 때만. `corner_start_pct`가 있으면 **현재 zone이 그 코너 시작 앞의 마지막 zone이거나 그 직전 zone**일 때만(zone 순서는 코너 시작에서 거꾸로 `pct_distance`로 센다). 출발선을 걸친 zone은 그 랩 번호에 속한 부분만 쓴다.
+5. full 길이 ≤ 허용 시간이면 full, 아니면 short 길이 ≤ 허용 시간이면 short, 둘 다 안 되면 이번엔 건너뜀(대기열 유지).
 6. 조립 불가(`duration` None) 메시지는 대기열에서 제거.
 
 - [ ] **Step 1: 실패하는 테스트** (FakeTTS로 만든 팩, zone `[(0.92, 0.15), (0.35, 0.45)]`, 코너 시작 0.50)
 
 ```python
 def test_silent_outside_zone():                # pct 0.25 → None
-def test_speaks_in_zone_before_corner():       # corner_start 0.50 메시지, pct 0.36 → Utterance
-def test_waits_for_zone_before_its_corner():   # corner_start 0.20 메시지, pct 0.36 → None (그 코너 앞 zone 아님 — 0.92~0.15만)
-def test_zone_wrapping_sf():                   # corner_start 0.20, pct 0.97 → Utterance
+def test_speaks_in_zone_before_corner():       # corner_start 0.50, target_lap=2, lap 2·pct 0.36 → Utterance
+def test_speaks_in_second_last_zone_too():     # corner_start 0.50, target_lap=2, lap 2·pct 0.05(코너 앞 두 번째 zone) → Utterance
+def test_waits_for_target_lap():               # corner_start 0.50, target_lap=2, lap 1·pct 0.40 → None
+def test_zone_wrapping_sf():                   # corner_start 0.20, target_lap=2, lap 2·pct 0.05 → Utterance
+def test_dropped_after_target_corner_passed(): # target_lap=2, lap 2·pct 0.25(코너 0.20 지남) → 버려짐, 이후 lap 3에서도 안 나옴
+def test_margin_blocks_tight_fit():            # 남은 거리 100m·30m/s·full 3.0초 → full 대신 short 또는 None
 def test_short_variant_when_full_too_long():   # 남은 시간 < full ≤ … → pieces == short 렌더
 def test_expired_dropped():                    # session_time > expires_at → None, 이후에도 안 나옴
 def test_busy_blocks():                        # busy=True → None
@@ -550,6 +577,7 @@ def test_busy_blocks():                        # busy=True → None
 class Player(Protocol):
     def play(self, audio: np.ndarray, utt: Utterance, at: float) -> None   # at = session_time
     def busy(self, now: float) -> bool
+    def stop(self, now: float) -> None    # 즉시 멈춤. 기록에는 실제 끝난 시각이 남는다
 class SoundDevicePlayer:   # sounddevice로 비동기 재생
 class LogPlayer:           # 재생 대신 (at, duration, template_id, 시작 pct) 기록, busy는 at+duration 기준
     log: list[SpokenRecord]
@@ -563,7 +591,7 @@ class Engine:
     def run(self) -> None
 ```
 
-엔진 흐름: 트랙 파일을 찾으면 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `LapSplitter.feed` → 완성 랩을 `Coach.on_lap` → `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
+엔진은 재생 중 차가 어떤 코너 구간에 들어가면 `Player.stop`을 부른다(코너 안 무발화의 마지막 안전장치). 소스 스트림이 끝나면 세션 상태를 모두 버린다. 엔진 흐름: 트랙 파일을 찾으면 그 코너·zone 사용. 없으면 **첫 유효 랩**에서 `segment_corners`·`derive_speak_zones`로 만들고 세션 끝까지 고정. 그 전에는 Coach·Scheduler를 만들지 않는다. 프레임마다 `LapSplitter.feed` → 완성 랩을 `Coach.on_lap` → `Scheduler.submit`, 그리고 `Scheduler.tick` → `Player.play`. `LogPlayer`의 `end_pct`는 재생 끝 시각의 프레임 위치.
 
 `pitbuddy replay FILE [--lang ko] [--voices DIR]... [--fast]`: 기본은 실시간 속도로 소리 재생. `--fast`는 sleep 없이 LogPlayer로 돌려 발화 기록 표를 출력.
 
@@ -572,6 +600,7 @@ class Engine:
 ```python
 def test_never_speaks_inside_corner():     # 모든 SpokenRecord의 [start_pct, end_pct]가 어떤 코너와도 겹치지 않음
 def test_at_most_two_coaching_per_lap():   # lap별 개수 ≤ 2
+def test_no_forced_stops_on_synthetic():   # 합성 세션에서 stop이 한 번도 불리지 않음(여유 규칙이 충분함)
 def test_speaks_about_worst_corner():      # 코너 2 실수 랩 다음 랩의 첫 발화 params.corner == 2
 def test_replay_fast_cli(tmp_path, capsys):  # 종료코드 0, 출력에 발화 표
 ```
@@ -616,4 +645,4 @@ def test_replay_fast_cli(tmp_path, capsys):  # 종료코드 0, 출력에 발화 
 
 ## 1단계 범위 밖 (하지 않음)
 
-정보 전달(연료·간격 등), 스포터 겹침 방지, 용어집(발음 사전), `record`, 설정 파일·GUI, 단위 전환(mph·ft), 엔지니어 톤, 칭찬 메시지, 정식 음성 프리셋, LLM. 모두 `docs/design.md` 로드맵 2단계 이후.
+정보 전달(연료·간격 등), 스포터 겹침 방지(필요한 다른 차·세션 상태 입력은 2단계 시작 때 "레이스 스냅샷"으로 추가 설계, `.npz`는 열 추가만으로 호환), 용어집(발음 사전), `record`, 설정 파일·GUI, 단위 전환(mph·ft), 엔지니어 톤, 칭찬 메시지, 정식 음성 프리셋, LLM. 모두 `docs/design.md` 로드맵 2단계 이후.

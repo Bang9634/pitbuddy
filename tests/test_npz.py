@@ -22,13 +22,22 @@ def test_npz_roundtrip_keeps_optional_none(tmp_path: Path) -> None:
     assert all(f.car_left_right is None for f in NpzSource(tmp_path / "s.npz").frames())
 
 
-def test_npz_rejects_mixed_optional(tmp_path: Path) -> None:
-    frames = synthetic_session_frames([{}])
+def test_npz_roundtrip_mixed_optional(tmp_path: Path) -> None:
     from dataclasses import replace
 
+    frames = synthetic_session_frames([{}])
     frames[0] = replace(frames[0], incidents=None)
-    with pytest.raises(ValueError, match="incidents"):
-        write_npz(tmp_path / "s.npz", synthetic_session(), frames)
+    write_npz(tmp_path / "s.npz", synthetic_session(), frames)
+    back = list(NpzSource(tmp_path / "s.npz").frames())
+    assert back[0].incidents is None and back[1].incidents == 0
+    assert back == frames
+
+
+def test_npz_keeps_exact_path(tmp_path: Path) -> None:
+    frames = synthetic_session_frames([{}])
+    write_npz(tmp_path / "s.tmp", synthetic_session(), frames)
+    assert (tmp_path / "s.tmp").exists() and not (tmp_path / "s.tmp.npz").exists()
+    assert list(NpzSource(tmp_path / "s.tmp").frames()) == frames
 
 
 def test_synthetic_lap_shape() -> None:
@@ -63,3 +72,9 @@ def test_synthetic_session_laps_continue() -> None:
     assert any(f.on_pit_road for f in frames if f.lap == 3)
     times = [f.session_time for f in frames]
     assert times == sorted(times)
+
+
+def test_synthetic_exit_speed_restored_after_slow_apex() -> None:
+    slow = synthetic_lap(1, 0.0, min_speed_delta_kmh={3: -5})
+    after = [f for f in slow if f.lap_dist > 0.88 * 3000 + 2]
+    assert after[0].speed == pytest.approx(250 / 3.6, rel=0.001)

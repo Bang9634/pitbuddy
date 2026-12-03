@@ -72,7 +72,7 @@ def _profile(
             bs = start + brake_shift_m.get(number, 0.0)
             a_nominal = (vs2 - va_nominal**2) / (2 * (apex - start))
             a_brake = max(a_nominal, (vs2 - va**2) / (2 * (apex - bs)))
-            a_accel = (vs2 - va_nominal**2) / (2 * (start + span - accel_from))
+            a_accel = (vs2 - va**2) / (2 * (start + span - accel_from))
 
             v_brake = np.sqrt(np.clip(vs2 - 2 * a_brake * (d - bs), va**2, vs2))
             v_accel = np.sqrt(np.clip(va**2 + 2 * a_accel * (d - accel_from), va**2, vs2))
