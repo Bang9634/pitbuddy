@@ -5,9 +5,19 @@ import io
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from pitbuddy import __version__
+
+if TYPE_CHECKING:
+    from pitbuddy.analysis.compare import CornerDelta
+    from pitbuddy.analysis.laps import Lap
+    from pitbuddy.geometry import CornerSpan
+    from pitbuddy.messages import Message
+    from pitbuddy.telemetry.frame import Frame
+
+# 패키지에 들어 있는 트랙 파일 폴더(T11에서 채움). --track-dir 다음에 찾는다.
+_BUILTIN_TRACK_DIR = Path(__file__).parent / "data" / "tracks"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -24,6 +34,15 @@ def build_parser() -> argparse.ArgumentParser:
     build = voices_commands.add_parser("build", help="OS 내장 TTS로 기본 음성 팩을 만든다")
     build.add_argument("--lang", choices=["ko", "en"], required=True)
     build.add_argument("--out", type=Path, required=True, help="WAV를 쓸 폴더")
+
+    analyze = commands.add_parser(
+        "analyze", help="녹화 파일을 분석해 랩·코너 델타·코칭 메시지를 출력"
+    )
+    analyze.add_argument("file", type=Path, help=".npz 녹화 파일 (.ibt는 아직 미지원)")
+    analyze.add_argument("--track-dir", type=Path, help="트랙 파일(YAML)을 찾을 폴더")
+    analyze.add_argument(
+        "--max-per-lap", type=int, choices=[1, 2], default=2, help="랩당 메시지 수"
+    )
     return parser
 
 
@@ -56,6 +75,127 @@ def _voices(args: argparse.Namespace) -> int:
     return 0
 
 
+def _lap_line(lap: "Lap", lap_time: float | None = None, note: str = "") -> str:
+    state = "유효" if lap.valid else f"무효({lap.invalid_reason})"
+    shown = lap_time if lap_time is not None else lap.lap_time
+    return f"랩 {lap.number}  {shown:7.3f}s  {state}{note}"
+
+
+def _signed(value: float | None, digits: int) -> str:
+    return "—" if value is None else f"{value:+.{digits}f}"
+
+
+def _delta_table(deltas: "list[CornerDelta]") -> list[str]:
+    lines = ["  코너  브레이크(m)  최저속(km/h)  스로틀(m)   손실(s)"]
+    for d in sorted(deltas, key=lambda d: d.corner):
+        brake = _signed(d.brake_m, 1) + ("*" if d.brake_clamped else "")
+        lines.append(
+            f"  {d.corner:>4}  {brake:>11}  {_signed(d.min_speed * 3.6, 1):>12}"
+            f"  {_signed(d.throttle_m, 1):>9}  {_signed(d.loss_s, 3):>8}"
+        )
+    return lines
+
+
+def _message_line(m: "Message") -> str:
+    params = " ".join(
+        f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v}" for k, v in m.params.items()
+    )
+    return f"  → 메시지 {m.template_id} {params}  대상 랩 {m.target_lap}  {m.strength}"
+
+
+def _corner_lines(corners: "list[CornerSpan]", source: str) -> list[str]:
+    lines = [f"코너 {len(corners)}개 ({source})"]
+    for c in corners:
+        across = "  (출발선을 넘음)" if c.end_pct < c.start_pct else ""
+        lines.append(f"  코너 {c.number}  {c.start_pct:.3f} → {c.end_pct:.3f}{across}")
+    return lines
+
+
+def _analyze(args: argparse.Namespace) -> int:
+    import zipfile
+
+    from pitbuddy.analysis.coach import Coach
+    from pitbuddy.analysis.compare import crossing_lap_time
+    from pitbuddy.analysis.corners import segment_corners
+    from pitbuddy.analysis.laps import LapSplitter
+    from pitbuddy.telemetry.npz import NpzSource
+    from pitbuddy.track import find_track_file
+
+    path = cast(Path, args.file)
+    if path.suffix.lower() == ".ibt":
+        print("ibt 미지원(T11): .npz 파일을 쓰세요", file=sys.stderr)
+        return 2
+    track_dir = cast("Path | None", args.track_dir)
+    dirs = ([track_dir] if track_dir is not None else []) + [_BUILTIN_TRACK_DIR]
+    try:
+        source = NpzSource(path)
+        session = source.session
+        track = find_track_file(session, dirs)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
+        print(f"{path}: 읽을 수 없음: {e}", file=sys.stderr)
+        return 1
+
+    length = session.track_length_m
+    print(
+        f"세션: {session.track_name} (track_id {session.track_id}, config {session.track_config!r})"
+        f"  길이 {length:.0f}m  차 {session.car_name}"
+    )
+    print("플레이어가 없으므로 고른 메시지는 모두 말한 것으로 본다(강도·반복 억제에 반영).")
+    print("* = 브레이크를 창 시작 전부터 밟고 있어 거리 조언에 쓰지 않음")
+    # TODO(T10): telemetry.align.LapAligner가 들어오면 프레임을 그것으로 정렬한 뒤 넣는다.
+    splitter = LapSplitter()
+    coach: Coach | None = None
+    seed: Lap | None = None
+    corner_note = ""
+    corners: list[CornerSpan] = []
+    last: Frame | None = None
+    for frame in source.frames():
+        last = frame
+        if coach is not None:
+            for m in coach.feed(frame):
+                coach.mark_spoken(m)
+            continue
+        lap = splitter.feed(frame)
+        if lap is None:
+            continue
+        if not lap.valid:
+            print(_lap_line(lap))
+            continue
+        seed = lap
+        if track is not None:
+            corners, corner_note = list(track.corners), f"트랙 파일 {track.name}"
+        else:
+            corners, corner_note = segment_corners(lap, length), f"랩 {lap.number}에서 자동 분할"
+        # 인계: 이 랩을 끝낸 프레임은 이미 splitter에 들어갔으므로 다음 프레임부터 Coach에 넣는다.
+        coach = Coach(corners, length, args.max_per_lap, seed=lap, splitter=splitter)
+    if coach is not None:
+        for m in coach.finish():  # 녹화 끝: 보류 중인 후보를 정리해 낸다
+            coach.mark_spoken(m)
+
+    if coach is not None and seed is not None:
+        # seed 랩타임도 출발선 통과 보간으로(다음 랩이 이어져 있으면)
+        following = next((e.lap for e in coach.evaluations if e.lap.lead_in is seed.frames), None)
+        seed_time = crossing_lap_time(seed, following.frames) if following is not None else None
+        print(_lap_line(seed, seed_time, "  → 레퍼런스(첫 유효 랩)"))
+        print("\n".join(_corner_lines(corners, corner_note)))
+        for e in coach.evaluations:
+            note = ""
+            if e.lap.valid and e.reference_number is not None:
+                note = f"  (레퍼런스 랩 {e.reference_number} 대비)"
+            print(_lap_line(e.lap, e.lap_time, note))
+            if e.deltas:
+                print("\n".join(_delta_table(e.deltas)))
+            for m in e.messages:
+                print(_message_line(m))
+            if e.promoted:
+                print("  → 레퍼런스가 됨(더 빠른 유효 랩)")
+    if last is not None:
+        print(f"랩 {last.lap}  미완성(파일 끝) — 평가하지 않음")
+    if coach is None:
+        print("유효 랩 없음 — 코칭 메시지 없음")
+    return 0
+
+
 def _tolerate_unencodable_output() -> None:
     """한국어를 못 쓰는 인코딩(예: Windows cp1252 리다이렉트)에서도 stdout 출력이 죽지 않게 한다.
 
@@ -75,4 +215,6 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if args.command == "voices":
         return _voices(args)
+    if args.command == "analyze":
+        return _analyze(args)
     return 0
