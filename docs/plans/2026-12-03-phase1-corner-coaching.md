@@ -716,7 +716,7 @@ class Engine:
 
 엔진 흐름 (순서 고정):
 1. `session = source.session`을 읽는다(첫 프레임 전에 준비됨). 트랙 파일을 찾는다(`pitbuddy.track.find_track_file`). 음성 팩 폴더가 하나도 없거나 비어 있으면 **시작 오류**(무음 세션과 구분). `--voices` 생략 시 기본 탐색 경로는 `voices/<lang>`.
-2. 모든 프레임은 먼저 `LapAligner.align`(`pitbuddy.telemetry.align`)을 거친다. 이후 모든 단계는 보정된 lap을 쓴다.
+2. 모든 프레임은 먼저 `LapAligner(track_length_m=session.track_length_m).align`(`pitbuddy.telemetry.align`)을 거친다(트랙 길이는 필수로 넘긴다 — 출발선 근처 견인 판정에 쓴다). `analyze`도 같다. 이후 모든 단계는 보정된 lap을 쓴다.
 3. 트랙 파일이 없으면 엔진의 `LapSplitter`로 **첫 유효 랩**을 찾는다. 그 랩을 반환한 `feed` 호출에서 splitter는 이미 새 랩 첫 프레임을 저장했으므로, **그 splitter 객체와 첫 유효 랩을 그대로** `Coach(..., seed=, splitter=)`에 넘기고 그 프레임을 Coach에 다시 넣지 않는다. 코너·zone은 그 랩에서 `segment_corners`·`derive_speak_zones`(`session.track_length_m`)로 정해 세션 끝까지 고정. 프레임을 처음부터 쌓지 않는다.
 4. 프레임마다 먼저: 재생 중이고 차가 코너 구간에 들어갔으면 **분석보다 먼저** `Player.stop`(마지막 안전장치, `forced_stop=True` 기록). 그다음 `Coach.feed` → `Scheduler.submit`. 그리고 **모든 프레임에서** `Scheduler.tick(frame, busy=player.busy(t) or 현재 위치가 코너 구간)`을 부른다(큐 갱신·폐기·재지정은 코너 안에서도 일어나고, 재생 시작만 막힌다). Utterance가 나오면 `VoicePack.assemble`(세션 시작 때 모든 조각을 미리 적재) → `Player.play` → `Coach.mark_spoken(message)`(T6에서 정의. 고른 조언 중 실제로 재생된 것만 반복 억제에 센다).
 5. 소스가 끝나면 `Player.close` 후 세션 상태를 모두 버린다.
