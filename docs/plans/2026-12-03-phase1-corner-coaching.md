@@ -428,6 +428,7 @@ class Coach:
                  seed: Lap | None = None, splitter: LapSplitter | None = None) -> None
     def feed(self, frame: Frame) -> list[Message]   # 내부 LapSplitter(넘겨받거나 새로). 레퍼런스 갱신 포함
     def mark_spoken(self, message: Message) -> None  # 엔진이 재생을 시작할 때 호출. 강도·반복 억제는 말한 것만 셈
+    def finish(self) -> list[Message]              # 스트림 끝: 끝나지 않은 늦은 코너는 잴 수 없음, 보류 후보를 낸다
     @property
     def reference(self) -> Lap | None
     evaluations: list[LapEvaluation]               # 끝난 랩마다 하나씩 추가(append-only)
@@ -438,12 +439,13 @@ class LapEvaluation:
     reference_number: int | None   # 이 랩이 끝났을 때의 레퍼런스 랩 번호
     deltas: list[CornerDelta]      # 출발선 코너 델타는 다음 랩에서 평가될 때 같은 객체에 붙는다
     messages: list[Message]
-    lap_time: float | None = None  # 보간한 출발선 통과 시각으로 잰 랩타임
+    lap_time: float | None = None  # 보간한 출발선 통과 시각으로 잰 랩타임(판정 전에는 None)
+    promoted: bool = False         # 이 랩이 레퍼런스가 되었는지
 ```
 
 인계(엔진): 엔진은 자기 LapSplitter에 프레임을 넣다가 첫 유효 랩이 나오면(그 랩을 끝낸 프레임 f는 이미 splitter에 들어가 있다) `Coach(..., seed=그 랩, splitter=그 splitter)`를 만들고 **f 다음 프레임부터** feed한다(f를 다시 넣지 않는다). seed의 랩타임은 seed 다음 랩이 끝날 때 그 랩의 첫 샘플로 계산한다.
 
-랩타임(레퍼런스 판정, 만료 시각)은 `compare.crossing_lap_time(lap, next_head)` = 끝 통과 − 시작 통과. 각 통과 시각은 펼친 위치가 바퀴 경계를 넘는 두 샘플 사이에서 보간한다(lead_in 꼬리, next_head 머리). 마지막−첫 프레임은 샘플 위상에 따라 한 틱까지 흔들리므로 쓰지 않는다(통과를 감싸지 못하면 그것으로 대신).
+랩타임(레퍼런스 판정, 만료 시각)은 `compare.crossing_lap_time(lap, next_head)` = 끝 통과 − 시작 통과. 각 통과 시각은 펼친 위치가 바퀴 경계를 넘는 두 샘플 사이에서 보간한다(lead_in 꼬리, next_head 머리). 마지막−첫 프레임은 샘플 위상에 따라 한 틱까지 흔들리므로 쓰지 않는다. 랩이 끝난 뒤 **출발선을 실제로 지난 샘플(펼친 위치, `compare.line_tracker`)이 올 때까지** 레퍼런스 판정·평가를 미룬다(랩 카운터가 일찍 바뀌면 랩을 끝낸 프레임이 출발선 전일 수 있음). 그래도 통과를 감싸지 못하거나 그 전에 다음 랩이 끝나거나 스트림이 끝나면(`finish`) 마지막−첫 프레임으로 대신한다. 레퍼런스 다음 랩(`ref_next`)은 번호만이 아니라 그 랩의 lead_in이 레퍼런스 랩의 프레임일 때만 인정한다(리셋으로 같은 번호가 다시 나와도 섞이지 않게).
 
 코너 하나의 "발생"은 진입한 랩(entry lap)에 속한다. 평가 시점:
 - **출발선을 넘지 않는 코너**: 그 랩이 끝날 때(LapSplitter가 Lap을 낼 때) 한꺼번에 평가하고 아래 정책 1~7을 적용한다.
@@ -462,9 +464,9 @@ class LapEvaluation:
 6. `loss_s` 큰 순으로 `max_per_lap`개.
 7. params는 `TEMPLATE_PARAMS`를 따른다: `corner`, `loss_s`(원값, 반올림하지 않음 — 읽을 때 반올림하고 순위도 원값으로), `distance_m`(brake_early·brake_late: `floor(min(abs(brake_m), MAX_BRAKE_ADVICE_M))`, throttle: `round(throttle_m)`), `speed_kmh`(`round(abs(min_speed)*3.6)`, 한 번만). `priority=COACHING`, `corner_start_pct = span.start_pct`, `expires_at = created_at + 2.5 × 진입 랩 랩타임`(안전장치. 한 번 다음 랩으로 미룬 메시지도 그 진입 전까지 살아 있게). `target_lap` = 메시지를 내는 순간의 진행도(랩 + pct, 출발선 근처 랩 카운터 어긋남 보정)보다 그 코너 시작(`target + start_pct`)이 앞인 가장 가까운 랩. 보통 `진입 랩 + 1`이고, 시작이 0.0이거나 평가 시점에 이미 지난 코너는 `진입 랩 + 2`.
 
-`throttle_m`은 최저속 지점 이후 0.90을 **아래에서 넘는** 교차만 센다. 정점부터 풀 스로틀이면 None(풀 스로틀 코너에 "늦게 밟음" 신호를 내지 않음). 브레이크는 창 시작에서 이미 밟고 있으면 창 시작.
+`throttle_m`은 최저속 지점 이후 0.90을 **아래에서 넘는** 교차만 센다. 유한한 0.90 미만 값을 본 뒤에만 교차를 기다린다. 정점부터 풀 스로틀이거나 정점 값이 유한하지 않고 그 뒤 계속 0.90 이상이면 None(풀 스로틀 코너에 "늦게 밟음" 신호를 내지 않음). 브레이크는 창 시작에서 이미 밟고 있으면 창 시작.
 
-`pitbuddy analyze <file.npz|file.ibt> [--track-dir DIR] [--max-per-lap N]`: `Coach.evaluations`로 출력한다. 플레이어가 없으므로 낸 메시지를 모두 `mark_spoken`한다(출력 머리에 표시). `telemetry.align.LapAligner`가 들어오면 프레임을 그것으로 정렬한 뒤 넣는다(T10). 랩마다 한 줄(번호, 랩타임, valid/사유)과 유효 랩의 코너별 델타 표, 그리고 그 랩에서 선택된 메시지의 template_id와 params를 출력. `.ibt` 지원은 T11 이후 활성화(그 전엔 "ibt 미지원" 오류 코드 2).
+`pitbuddy analyze <file.npz|file.ibt> [--track-dir DIR] [--max-per-lap N]`: `Coach.evaluations`로 출력한다(레퍼런스가 된 랩은 `promoted`로 표시, seed 랩타임도 통과 보간). 플레이어가 없으므로 낸 메시지를 모두 `mark_spoken`한다(출력 머리에 표시). 파일 끝에서 `Coach.finish()`를 부른다. `telemetry.align.LapAligner`가 들어오면 프레임을 그것으로 정렬한 뒤 넣는다(T10). 랩마다 한 줄(번호, 랩타임, valid/사유)과 유효 랩의 코너별 델타 표, 그리고 그 랩에서 선택된 메시지의 template_id와 params를 출력. `.ibt` 지원은 T11 이후 활성화(그 전엔 "ibt 미지원" 오류 코드 2).
 
 - [ ] **Step 1: 실패하는 테스트**
 

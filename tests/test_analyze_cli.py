@@ -90,3 +90,27 @@ def test_analyze_bad_track_file(tmp_path: Path, capsys: pytest.CaptureFixture[st
     path = npz(tmp_path, [{}, {}, {}])
     assert main(["analyze", str(path), "--track-dir", str(tracks)]) == 1
     assert "bad.yaml" in capsys.readouterr().err
+
+
+def test_analyze_bad_zip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = tmp_path / "broken.npz"
+    path.write_bytes(b"PK\x03\x04 not really a zip")
+    assert main(["analyze", str(path)]) == 1
+    assert "broken.npz" in capsys.readouterr().err
+
+
+def test_analyze_finish_at_end_of_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from tests.synthetic import SyntheticCorner
+
+    corners = [SyntheticCorner(0.20, 0.30, 90), SyntheticCorner(0.985, 0.06, 90)]
+    laps: list[dict[str, Any]] = [{"corners": corners} for _ in range(4)]
+    laps[2] = {"corners": corners, "brake_shift_m": {1: -12}}
+    frames = [
+        f
+        for f in synthetic_session_frames(laps)
+        if f.lap < 4 or (f.lap == 4 and f.lap_dist_pct < 0.04)
+    ]
+    path = tmp_path / "s.npz"
+    write_npz(path, synthetic_session(), frames)
+    assert main(["analyze", str(path)]) == 0
+    assert "coach.brake_early" in capsys.readouterr().out

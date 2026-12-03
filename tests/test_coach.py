@@ -415,3 +415,62 @@ def test_sf_exit_uses_unrolled_position_with_early_counter() -> None:
     out = run(frames, SF_SPANS)[1]
     assert [(m.params["corner"], m.target_lap) for _, m in out] == [(3, 4)]
     assert out[0][0] == next(f for f in frames[cross:] if f.lap_dist_pct >= 0.06)
+
+
+def test_early_counter_does_not_promote_identical_lap() -> None:
+    # 3→4 랩 카운터가 출발선보다 2틱 일찍 바뀌어 3랩이 출발선 전 샘플에서 끝난다. 랩타임은 출발선을
+    # 실제로 지난 샘플이 온 뒤 보간으로 재므로, 같은 주행인 3랩이 레퍼런스(2랩)를 바꾸지 않는다.
+    frames = synthetic_session_frames([{}, {}, {}, {}, {}])
+    cross = next(i for i in range(1, len(frames)) if frames[i].lap == 4 and frames[i - 1].lap == 3)
+    for i in (cross - 2, cross - 1):
+        frames[i] = replace(frames[i], lap=4)
+    coach, out = run(frames, SPANS)
+    assert out == []
+    assert coach.reference is not None and coach.reference.number == 2
+    e3 = next(e for e in coach.evaluations if e.lap.number == 3)
+    assert e3.promoted is False
+    assert e3.lap_time == pytest.approx(coach.reference_time, abs=1e-4)
+
+
+def test_reference_next_must_follow_reference_lap() -> None:
+    # 랩 번호 1,2,3,4,2,3,4,5(리셋으로 2부터 다시). 두 번째 "3"은 레퍼런스(2랩) 다음 랩이 아니다.
+    numbers = [1, 2, 3, 4, 2, 3, 4, 5, 6]
+    frames = [
+        replace(f, lap=numbers[f.lap - 1])
+        for f in synthetic_session_frames([{"corners": SF_CORNERS} for _ in numbers])
+    ]
+    coach, out = run(frames, SF_SPANS)
+    assert out == []
+    late = [d for e in coach.evaluations for d in e.deltas if d.corner == 3]
+    assert len(late) >= 4
+    assert all(abs(d.loss_s) < 0.005 for d in late)
+
+
+def test_finish_releases_held_candidates_at_end_of_recording() -> None:
+    # 3랩에 일반 코너 실수, 녹화가 4랩 4% 지점에서 끝남(출발선 코너 끝은 6%).
+    frames = synthetic_session_frames(sf_laps(2, brake_shift_m={2: -12}))
+    frames = [f for f in frames if f.lap < 4 or (f.lap == 4 and f.lap_dist_pct < 0.04)]
+    coach, out = run(frames, SF_SPANS)
+    assert out == []
+    finished = coach.finish()
+    assert [(m.template_id, m.params["corner"]) for m in finished] == [("coach.brake_early", 2)]
+    e3 = next(e for e in coach.evaluations if e.lap.number == 3)
+    assert [d.corner for d in e3.deltas] == [1, 2]  # 출발선 코너는 잴 수 없음
+    assert coach.finish() == []  # 두 번 불러도 같은 메시지를 다시 내지 않는다
+
+
+def test_finish_decides_lap_waiting_for_line_crossing() -> None:
+    # 3랩이 끝난 직후(4랩 첫 프레임이 출발선 전, 카운터 일찍) 녹화가 끝남
+    # → finish에서 대체 랩타임으로 판정한다.
+    frames = synthetic_session_frames([{}, {}, MISTAKE, {}])
+    cross = next(i for i in range(1, len(frames)) if frames[i].lap == 4 and frames[i - 1].lap == 3)
+    frames[cross - 1] = replace(frames[cross - 1], lap=4)
+    coach, out = run(frames[:cross], SPANS)
+    assert out == []
+    assert [m.template_id for m in coach.finish()] == ["coach.brake_early"]
+
+
+def test_promoted_flag() -> None:
+    coach, _ = run(synthetic_session_frames([{}, MISTAKE, {}, {}]), SPANS)
+    promoted = {e.lap.number: e.promoted for e in coach.evaluations}
+    assert promoted == {1: False, 2: True, 3: True}

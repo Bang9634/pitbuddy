@@ -112,7 +112,10 @@ def _corner_lines(corners: "list[CornerSpan]", source: str) -> list[str]:
 
 
 def _analyze(args: argparse.Namespace) -> int:
+    import zipfile
+
     from pitbuddy.analysis.coach import Coach
+    from pitbuddy.analysis.compare import crossing_lap_time
     from pitbuddy.analysis.corners import segment_corners
     from pitbuddy.analysis.laps import LapSplitter
     from pitbuddy.telemetry.npz import NpzSource
@@ -128,7 +131,7 @@ def _analyze(args: argparse.Namespace) -> int:
         source = NpzSource(path)
         session = source.session
         track = find_track_file(session, dirs)
-    except (OSError, ValueError, KeyError) as e:
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
         print(f"{path}: 읽을 수 없음: {e}", file=sys.stderr)
         return 1
 
@@ -142,6 +145,8 @@ def _analyze(args: argparse.Namespace) -> int:
     # TODO(T10): telemetry.align.LapAligner가 들어오면 프레임을 그것으로 정렬한 뒤 넣는다.
     splitter = LapSplitter()
     coach: Coach | None = None
+    seed: Lap | None = None
+    corner_note = ""
     corners: list[CornerSpan] = []
     last: Frame | None = None
     for frame in source.frames():
@@ -156,19 +161,23 @@ def _analyze(args: argparse.Namespace) -> int:
         if not lap.valid:
             print(_lap_line(lap))
             continue
-        print(_lap_line(lap, note="  → 레퍼런스(첫 유효 랩)"))
+        seed = lap
         if track is not None:
-            corners = list(track.corners)
-            print("\n".join(_corner_lines(corners, f"트랙 파일 {track.name}")))
+            corners, corner_note = list(track.corners), f"트랙 파일 {track.name}"
         else:
-            corners = segment_corners(lap, length)
-            print("\n".join(_corner_lines(corners, f"랩 {lap.number}에서 자동 분할")))
+            corners, corner_note = segment_corners(lap, length), f"랩 {lap.number}에서 자동 분할"
         # 인계: 이 랩을 끝낸 프레임은 이미 splitter에 들어갔으므로 다음 프레임부터 Coach에 넣는다.
         coach = Coach(corners, length, args.max_per_lap, seed=lap, splitter=splitter)
-
     if coach is not None:
-        refs = {e.reference_number for e in coach.evaluations}
-        final_ref = coach.reference
+        for m in coach.finish():  # 녹화 끝: 보류 중인 후보를 정리해 낸다
+            coach.mark_spoken(m)
+
+    if coach is not None and seed is not None:
+        # seed 랩타임도 출발선 통과 보간으로(다음 랩이 이어져 있으면)
+        following = next((e.lap for e in coach.evaluations if e.lap.lead_in is seed.frames), None)
+        seed_time = crossing_lap_time(seed, following.frames) if following is not None else None
+        print(_lap_line(seed, seed_time, "  → 레퍼런스(첫 유효 랩)"))
+        print("\n".join(_corner_lines(corners, corner_note)))
         for e in coach.evaluations:
             note = ""
             if e.lap.valid and e.reference_number is not None:
@@ -178,7 +187,7 @@ def _analyze(args: argparse.Namespace) -> int:
                 print("\n".join(_delta_table(e.deltas)))
             for m in e.messages:
                 print(_message_line(m))
-            if e.lap.valid and (e.lap.number in refs or e.lap is final_ref):
+            if e.promoted:
                 print("  → 레퍼런스가 됨(더 빠른 유효 랩)")
     if last is not None:
         print(f"랩 {last.lap}  미완성(파일 끝) — 평가하지 않음")

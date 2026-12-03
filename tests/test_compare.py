@@ -543,3 +543,23 @@ def test_corner_end_tracker_uses_unrolled_position() -> None:
     )
     assert passed.lap_dist_pct >= 0.06
     assert passed == next(f for f in laps[2].frames if f.lap_dist_pct >= 0.06)
+
+
+def test_non_finite_throttle_at_apex_does_not_arm() -> None:
+    # 정점 샘플의 스로틀이 NaN이고 그 뒤로 계속 1.0 → 0.90 아래 값을 본 적이 없으므로 교차 없음.
+    lap = middle_lap()
+    corner = [i for i, f in enumerate(lap.frames) if 0.50 <= f.lap_dist_pct <= 0.60]
+    apex = min(corner, key=lambda i: lap.frames[i].speed)
+    frames = tuple(
+        replace(f, throttle=float("nan"))
+        if i == apex
+        else replace(f, throttle=1.0)
+        if i in corner and i > apex
+        else f
+        for i, f in enumerate(lap.frames)
+    )
+    m = measure_corner(
+        occurrence_samples(replace(lap, frames=frames), SPANS[1]), 2, SPANS[1], 0.30, L
+    )
+    assert m is not None
+    assert m.throttle_m is None

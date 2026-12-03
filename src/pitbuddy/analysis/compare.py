@@ -168,7 +168,9 @@ def _onset(
     교차 위치는 직전 점과 선형 보간한다(직전 점이 없으면 그 샘플).
     """
     v0 = _value_at(track, i, x, value)
-    armed = True  # 아래에 있다가 넘는 교차를 기다리는 중
+    # armed = threshold 아래 값을 보았다(교차를 기다리는 중). already_on_counts가 아니면(스로틀)
+    # 유한한 아래 값을 본 뒤에만 무장한다 — 정점 값이 유한하지 않다고 바로 교차로 치지 않는다.
+    armed = already_on_counts
     prev: tuple[float, float] | None = None
     if math.isfinite(v0):
         if v0 >= threshold:
@@ -176,6 +178,7 @@ def _onset(
                 return x
             armed = False
         else:
+            armed = True
             prev = (x, v0)
     first = i + 1 if track.pos[i] == x else i
     for j in range(first, hi + 1):
@@ -333,7 +336,7 @@ def compare_laps(
     return deltas
 
 
-_CROSSING_CONTEXT = 30  # 출발선 통과를 찾을 때 앞뒤로 볼 샘플 수(랩 카운터 어긋남 대비)
+_CROSSING_CONTEXT = 30  # 시작 통과를 찾을 때 볼 lead_in 꼬리 샘플 수(랩 카운터 어긋남 대비)
 
 
 def crossing_lap_time(lap: Lap, next_head: Sequence[Frame]) -> float | None:
@@ -343,7 +346,7 @@ def crossing_lap_time(lap: Lap, next_head: Sequence[Frame]) -> float | None:
     next_head 머리 사용). 샘플 위상과 관계없이 같은 주행이면 같은 값이 나온다. 시작이나 끝 통과를
     샘플이 감싸지 못하면 None.
     """
-    samples = lap.lead_in[-_CROSSING_CONTEXT:] + lap.frames + tuple(next_head[:_CROSSING_CONTEXT])
+    samples = lap.lead_in[-_CROSSING_CONTEXT:] + lap.frames + tuple(next_head)
     track = _unroll(samples, 1.0)
     turn = _entry_turn(track, lap.number)
     if turn is None:
@@ -367,3 +370,16 @@ def corner_end_tracker(lap: Lap, span: CornerSpan) -> tuple[PositionTracker, flo
         return None
     tracker = PositionTracker(track.turns[-1], track.frames[-1].lap_dist_pct)
     return tracker, _corner_end(turn, span, 1.0)
+
+
+def line_tracker(lap: Lap) -> tuple[PositionTracker, float] | None:
+    """lap 끝의 출발선 위치(바퀴 단위)와, lap.lead_in + lap.frames까지 펼친 추적기.
+
+    다음 프레임의 pct를 넣어 돌려받은 위치가 출발선 위치 이상이면 실제로 출발선을 지난 것이다
+    (랩 카운터가 일찍 바뀌어 새 랩 번호를 단 출발선 직전 샘플은 아직 지나지 않은 것).
+    """
+    track = _unroll(lap.lead_in + lap.frames, 1.0)
+    turn = _entry_turn(track, lap.number)
+    if turn is None or not track.frames:
+        return None
+    return PositionTracker(track.turns[-1], track.frames[-1].lap_dist_pct), float(turn + 1)
