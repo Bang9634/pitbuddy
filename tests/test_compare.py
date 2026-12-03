@@ -278,3 +278,109 @@ def test_unroll_uses_position_not_lap_counter() -> None:
 def test_metrics_type() -> None:
     m = measure_corner(occurrence_samples(middle_lap(), SPANS[0]), 2, SPANS[0], 0.88, L)
     assert isinstance(m, CornerMetrics)
+
+
+def split_frames(frames: list[Frame]) -> list[Lap]:
+    splitter = LapSplitter()
+    return [lap for f in frames if (lap := splitter.feed(f)) is not None]
+
+
+@pytest.mark.parametrize("shift", [-2, 2])
+def test_counter_shift_before_split_keeps_sf_measurement(shift: int) -> None:
+    # 랩 카운터 2→3 변화가 출발선 통과보다 2프레임 일찍(-2)/늦게(+2) 일어난 원본을
+    # LapSplitter로 나눈다.
+    # 일찍이면 3랩 머리에 출발선 전 샘플(pct 0.999x)이 들어간다.
+    frames = synthetic_session_frames([{"corners": [SF]}] * 4)
+    base_laps = split_frames(frames)
+    base = measure_corner(sf_occurrence(base_laps, 2), 2, SF_SPAN, 0.06, L)
+    assert base is not None
+
+    cross = next(i for i in range(1, len(frames)) if frames[i].lap == 3 and frames[i - 1].lap == 2)
+    shifted = list(frames)
+    if shift < 0:
+        for i in range(cross + shift, cross):
+            shifted[i] = replace(shifted[i], lap=3)
+    else:
+        for i in range(cross, cross + shift):
+            shifted[i] = replace(shifted[i], lap=2)
+    laps = split_frames(shifted)
+    if shift < 0:
+        assert laps[2].frames[0].lap_dist_pct > 0.99  # 출발선 전 샘플이 3랩 머리에
+    assert measure_corner(sf_occurrence(laps, 2), 2, SF_SPAN, 0.06, L) == base
+
+
+def test_nan_position_off_track_frame_dirties_window() -> None:
+    lap = middle_lap()
+    i = next(i for i, f in enumerate(lap.frames) if f.lap_dist_pct >= 0.52)
+    frames = list(lap.frames)
+    frames[i] = replace(frames[i], lap_dist_pct=float("nan"), track_surface=0)
+    dirty = replace(lap, frames=tuple(frames))
+    assert measure_corner(occurrence_samples(dirty, SPANS[1]), 2, SPANS[1], 0.30, L) is None
+    # 위치만 NaN이고 정상 주행인 프레임은 측정을 막지 않는다.
+    frames[i] = replace(frames[i], track_surface=3)
+    nan_only = replace(lap, frames=tuple(frames))
+    assert measure_corner(occurrence_samples(nan_only, SPANS[1]), 2, SPANS[1], 0.30, L) is not None
+
+
+def test_throttle_crossing_after_corner_end_is_none() -> None:
+    lap = middle_lap()
+    k = next(i for i, f in enumerate(lap.frames) if f.lap_dist_pct >= 0.30) - 1
+    u0, u1 = lap.frames[k].lap_dist, lap.frames[k + 1].lap_dist
+    end_pct = (u0 + 0.1 * (u1 - u0)) / L  # 코너 끝이 두 샘플 사이 앞쪽 10% 지점
+    # 정점 뒤부터 샘플 k까지 스로틀 0, k+1부터 1.0 → 0.90 교차는 두 샘플 사이 90% 지점(코너 끝 뒤)
+    frames = tuple(
+        replace(f, throttle=0.0) if f.lap_dist_pct > 0.24 and i <= k else f
+        for i, f in enumerate(lap.frames)
+    )
+    span = CornerSpan(1, 0.20, end_pct)
+    m = measure_corner(occurrence_samples(replace(lap, frames=frames), span), 2, span, 0.88, L)
+    assert m is not None
+    assert m.throttle_m is None
+
+
+def test_brake_already_on_at_window_start() -> None:
+    # 창 시작 바로 앞 샘플에서 브레이크 1.0(놓는 중), 창 시작의 보간 값 ≥ 0.10 → 시작 = 창 시작
+    lap = middle_lap()
+    b = next(i for i, f in enumerate(lap.frames) if f.lap_dist_pct >= 1400 / L) - 1
+    u0, u1 = lap.frames[b].lap_dist, lap.frames[b + 1].lap_dist
+    w_start = u0 + 0.05 * (u1 - u0)
+    frames = list(lap.frames)
+    frames[b] = replace(frames[b], brake=1.0)
+    braking = replace(lap, frames=tuple(frames))
+    m = measure_corner(occurrence_samples(braking, SPANS[1]), 2, SPANS[1], w_start / L, L)
+    assert m is not None
+    assert m.brake_m == pytest.approx(w_start - 1500, abs=1e-6)
+
+
+def test_nan_speed_ignored_for_apex() -> None:
+    lap = middle_lap()
+    first_in_corner = next(i for i, f in enumerate(lap.frames) if f.lap_dist_pct >= 0.50)
+    frames = list(lap.frames)
+    frames[first_in_corner] = replace(frames[first_in_corner], speed=float("nan"))
+    m = measure_corner(
+        occurrence_samples(replace(lap, frames=tuple(frames)), SPANS[1]), 2, SPANS[1], 0.30, L
+    )
+    assert m is not None
+    assert m.min_speed * 3.6 == pytest.approx(120, abs=0.5)
+
+    all_nan = tuple(
+        replace(f, speed=float("nan")) if 0.50 <= f.lap_dist_pct <= 0.60 else f for f in lap.frames
+    )
+    assert (
+        measure_corner(
+            occurrence_samples(replace(lap, frames=all_nan), SPANS[1]), 2, SPANS[1], 0.30, L
+        )
+        is None
+    )
+
+
+def test_corner_end_exactly_on_next_turn_start() -> None:
+    # 0.922 → 0.0(끝이 출발선). 2랩은 samples에서 두 번째 바퀴(lead_in이 첫 바퀴).
+    # 다음 랩 첫 샘플을 정확히 pct 0.0으로 두면 그 샘플이 코너 끝을 감싸야 한다.
+    corners = [SyntheticCorner(0.922, 1.0, 120)]
+    span = CornerSpan(1, 0.922, 0.0)
+    laps = session_laps([{"corners": corners}] * 4)
+    head = (replace(laps[2].frames[0], lap_dist_pct=0.0, lap_dist=0.0), *laps[2].frames[1:])
+    samples = occurrence_samples(laps[1], span, head)
+    assert samples[-1] == head[0]
+    assert measure_corner(samples, 2, span, 0.0, L) is not None

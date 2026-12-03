@@ -37,61 +37,85 @@ class CornerDelta:
     loss_s: float  # lap - ref. 양수 = 잃음
 
 
-def _unroll(frames: Sequence[Frame], track_length_m: float) -> list[float]:
-    """위치를 펼친 거리(m)로. 첫 샘플의 바퀴가 0."""
-    laps_done = 0
-    out: list[float] = []
+@dataclass(frozen=True)
+class _Track:
+    """위치가 유한한 샘플만 펼친 것. orig[i]는 원래 samples에서의 인덱스."""
+
+    frames: list[Frame]
+    orig: list[int]
+    turns: list[int]  # 몇 번째 바퀴인지(첫 샘플의 바퀴가 0)
+    pos: list[float]  # (바퀴 + pct) × length
+
+
+def _unroll(samples: Sequence[Frame], length: float) -> _Track:
+    """위치(pct)로 펼친다. pct가 0.5 넘게 줄면 다음 바퀴, 0.5 넘게 늘면 이전 바퀴."""
+    track = _Track([], [], [], [])
+    turn = 0
     prev: float | None = None
-    for f in frames:
+    for i, f in enumerate(samples):
         pct = f.lap_dist_pct
+        if not math.isfinite(pct):
+            continue
         if prev is not None:
             if pct - prev < -0.5:
-                laps_done += 1
+                turn += 1
             elif pct - prev > 0.5:
-                laps_done -= 1
-        out.append((laps_done + pct) * track_length_m)
+                turn -= 1
+        track.frames.append(f)
+        track.orig.append(i)
+        track.turns.append(turn)
+        track.pos.append((turn + pct) * length)
         prev = pct
-    return out
+    return track
 
 
-def _entry_turn(
-    frames: Sequence[Frame], unrolled: list[float], entry_lap: int, length: float
-) -> int | None:
-    """entry_lap이 펼친 거리에서 몇 번째 바퀴인지. 출발선에서 먼 샘플(pct 0.1~0.9)의 다수결."""
-    turns = [
-        int(math.floor(u / length))
-        for f, u in zip(frames, unrolled, strict=True)
-        if f.lap == entry_lap and 0.1 < f.lap_dist_pct < 0.9
-    ]
+def _entry_turn(track: _Track, entry_lap: int) -> int | None:
+    """entry_lap이 몇 번째 바퀴인지. 출발선에서 먼 샘플(pct 0.1~0.9)의 다수결, 없으면 그 랩 전체."""
+    pairs = list(zip(track.frames, track.turns, strict=True))
+    turns = [t for f, t in pairs if f.lap == entry_lap and 0.1 < f.lap_dist_pct < 0.9]
     if not turns:
-        turns = [
-            int(math.floor(u / length))
-            for f, u in zip(frames, unrolled, strict=True)
-            if f.lap == entry_lap
-        ]
+        turns = [t for f, t in pairs if f.lap == entry_lap]
     if not turns:
         return None
     counts = Counter(turns)
     return min(counts, key=lambda t: (-counts[t], t))
 
 
-def _first_at_or_after(unrolled: list[float], x: float) -> int | None:
-    """x에 처음 닿는 샘플 인덱스. 그 앞에 x 이하 샘플이 있어야(감싸야) 한다."""
-    for i, u in enumerate(unrolled):
+def _corner_end(turn: int, span: CornerSpan, length: float) -> float:
+    """entry 바퀴 turn에 진입한 코너의 끝 위치. 샘플 위치와 같은 식((바퀴 + pct) × length)으로."""
+    end_turn = turn + 1 if span.end_pct <= span.start_pct else turn
+    return (end_turn + span.end_pct) * length
+
+
+def _first_at_or_after(pos: list[float], x: float) -> int | None:
+    """x에 처음 닿는 샘플 인덱스. 그 앞에 x보다 앞선 샘플이 있어야(감싸야) 한다."""
+    for i, u in enumerate(pos):
         if u >= x:
-            if u == x or (i > 0 and unrolled[i - 1] < x):
+            if u == x or (i > 0 and pos[i - 1] < x):
                 return i
             return None
     return None
 
 
-def _time_at(frames: Sequence[Frame], unrolled: list[float], i: int, x: float) -> float:
-    """샘플 i-1과 i 사이에서 위치 x를 지난 시각(선형 보간). unrolled[i] == x면 그 샘플 시각."""
-    if unrolled[i] == x:
-        return frames[i].session_time
-    u0, u1 = unrolled[i - 1], unrolled[i]
-    t0, t1 = frames[i - 1].session_time, frames[i].session_time
-    return t0 + (t1 - t0) * (x - u0) / (u1 - u0)
+def _interp(x: float, x0: float, x1: float, y0: float, y1: float) -> float:
+    return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+
+
+def _value_at(track: _Track, i: int, x: float, value: Callable[[Frame], float]) -> float:
+    """샘플 i-1과 i 사이 위치 x의 값(선형 보간). pos[i] == x면 그 샘플 값."""
+    if track.pos[i] == x:
+        return value(track.frames[i])
+    return _interp(
+        x,
+        track.pos[i - 1],
+        track.pos[i],
+        value(track.frames[i - 1]),
+        value(track.frames[i]),
+    )
+
+
+def _time(f: Frame) -> float:
+    return f.session_time
 
 
 def _brake(f: Frame) -> float:
@@ -102,27 +126,34 @@ def _throttle(f: Frame) -> float:
     return f.throttle
 
 
-def _first_on(
-    frames: Sequence[Frame],
-    unrolled: list[float],
-    lo: int,
+def _onset(
+    track: _Track,
+    i: int,
+    x: float,
     hi: int,
-    lo_x: float,
     value: Callable[[Frame], float],
     threshold: float,
 ) -> float | None:
-    """인덱스 [lo, hi]에서 값이 처음 threshold 이상이 되는 위치(m, 펼친 거리). 앞 샘플과 보간."""
-    for i in range(lo, hi + 1):
-        v = value(frames[i])
+    """위치 x(샘플 i에 닿거나 i-1과 i 사이)부터 샘플 hi까지 값이 처음 threshold 이상이 되는 위치.
+
+    x에서 이미 threshold 이상이면 x. 그 뒤 교차 위치는 직전 점과 선형 보간.
+    유한하지 않은 값은 건너뛴다.
+    """
+    v0 = _value_at(track, i, x, value)
+    if v0 >= threshold:
+        return x
+    prev_x, prev_v = x, v0
+    first = i + 1 if track.pos[i] == x else i
+    for j in range(first, hi + 1):
+        v = value(track.frames[j])
+        if not math.isfinite(v):
+            continue
+        u = track.pos[j]
         if v >= threshold:
-            if i == 0:
-                return max(unrolled[i], lo_x)
-            prev_v = value(frames[i - 1])
-            if prev_v >= threshold:
-                return max(unrolled[i - 1], lo_x)
-            frac = (threshold - prev_v) / (v - prev_v)
-            x = unrolled[i - 1] + frac * (unrolled[i] - unrolled[i - 1])
-            return max(x, lo_x)
+            if not math.isfinite(prev_v):
+                return u
+            return prev_x + (threshold - prev_v) / (v - prev_v) * (u - prev_x)
+        prev_x, prev_v = u, v
     return None
 
 
@@ -135,41 +166,47 @@ def measure_corner(
 ) -> CornerMetrics | None:
     """entry_lap에 진입한 이 코너를 잰다.
 
-    창 [max(시작 - 150m, 직전 코너 끝), 끝]을 samples가 감싸지 못하거나, 창 안 프레임이 깨끗하지
-    않으면(window_is_clean) None.
+    창 [max(시작 - 150m, 직전 코너 끝), 끝]을 samples가 감싸지 못하거나, 창(경계 앞뒤 샘플과 그 사이
+    위치가 유한하지 않은 프레임 포함)이 깨끗하지 않으면(window_is_clean) None.
     """
     length = track_length_m
-    frames = [f for f in samples if math.isfinite(f.lap_dist_pct)]
-    if not frames or not (math.isfinite(length) and length > 0):
+    if not (math.isfinite(length) and length > 0):
         return None
-    unrolled = _unroll(frames, length)
-    turn = _entry_turn(frames, unrolled, entry_lap, length)
+    track = _unroll(samples, length)
+    turn = _entry_turn(track, entry_lap)
     if turn is None:
         return None
     start = (turn + span.start_pct) * length
-    end = start + pct_distance(span.start_pct, span.end_pct) * length
-    prev_end = start - pct_distance(prev_end_pct, span.start_pct) * length
-    w_start = max(start - APPROACH_M, prev_end)
+    end = _corner_end(turn, span, length)
+    prev_turn = turn if prev_end_pct <= span.start_pct else turn - 1
+    w_start = max(start - APPROACH_M, (prev_turn + prev_end_pct) * length)
 
-    i0 = _first_at_or_after(unrolled, w_start)
-    i1 = _first_at_or_after(unrolled, end)
+    pos = track.pos
+    i0 = _first_at_or_after(pos, w_start)
+    i1 = _first_at_or_after(pos, end)
     if i0 is None or i1 is None or i1 <= i0:
         return None
-    lo = i0 - 1 if unrolled[i0] > w_start else i0
-    if not window_is_clean(frames[lo : i1 + 1]):
+    lo = i0 - 1 if pos[i0] > w_start else i0
+    if not window_is_clean(samples[track.orig[lo] : track.orig[i1] + 1]):
         return None
 
-    corner_idx = [i for i in range(i0, i1 + 1) if start <= unrolled[i] <= end]
+    corner_idx = [
+        i
+        for i in range(i0, i1 + 1)
+        if start <= pos[i] <= end and math.isfinite(track.frames[i].speed)
+    ]
     if not corner_idx:
         return None
-    i_min = min(corner_idx, key=lambda i: frames[i].speed)
+    i_min = min(corner_idx, key=lambda i: track.frames[i].speed)
 
-    brake = _first_on(frames, unrolled, i0, i_min, w_start, _brake, BRAKE_ON)
-    throttle = _first_on(frames, unrolled, i_min, i1, unrolled[i_min], _throttle, THROTTLE_ON)
-    duration = _time_at(frames, unrolled, i1, end) - _time_at(frames, unrolled, i0, w_start)
+    brake = _onset(track, i0, w_start, i_min, _brake, BRAKE_ON)
+    throttle = _onset(track, i_min, pos[i_min], i1, _throttle, THROTTLE_ON)
+    if throttle is not None and throttle > end:
+        throttle = None
+    duration = _value_at(track, i1, end, _time) - _value_at(track, i0, w_start, _time)
     return CornerMetrics(
         brake_m=None if brake is None else brake - start,
-        min_speed=frames[i_min].speed,
+        min_speed=track.frames[i_min].speed,
         throttle_m=None if throttle is None else throttle - start,
         time_in_window=duration,
     )
@@ -180,21 +217,23 @@ def occurrence_samples(
 ) -> tuple[Frame, ...]:
     """lap에 진입한 이 코너의 samples = lap.lead_in + lap.frames + (필요한 만큼의) next_head.
 
-    출발선을 넘는 코너(end < start, 끝이 출발선인 코너 포함)는 next_head에서 코너 끝을 처음 넘는
-    샘플까지 넣는다. 랩 안에서 끝나는 코너는 랩의 마지막 샘플이 코너 끝에 못 미칠 때만 next_head의
-    첫 샘플을 넣는다.
+    next_head는 펼친 위치(measure_corner와 같은 펼치기)로 코너 끝을 처음 넘는 샘플까지만 붙인다.
+    lap 안에서 이미 코너 끝을 넘으면 붙이지 않는다. 랩 카운터가 출발선보다 일찍 바뀌어 next_head
+    머리에 출발선 전 샘플이 있어도 위치로 판단하므로 잘리지 않는다.
     """
     base = lap.lead_in + lap.frames
     if not next_head:
         return base
-    if span.end_pct < span.start_pct:
-        for k, f in enumerate(next_head):
-            if f.lap_dist_pct >= span.end_pct:
-                return base + tuple(next_head[: k + 1])
-        return base + tuple(next_head)
-    if lap.frames and lap.frames[-1].lap_dist_pct < span.end_pct:
-        return base + (next_head[0],)
-    return base
+    combined = base + tuple(next_head)
+    track = _unroll(combined, 1.0)
+    turn = _entry_turn(track, lap.number)
+    if turn is None:
+        return combined
+    end = _corner_end(turn, span, 1.0)
+    for i, u in zip(track.orig, track.pos, strict=True):
+        if u >= end:
+            return combined[: max(i + 1, len(base))]
+    return combined
 
 
 def _delta(corner: int, lap: CornerMetrics, ref: CornerMetrics) -> CornerDelta:

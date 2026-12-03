@@ -22,7 +22,7 @@ class Lap:
     valid: bool
     # "first", "pit", "off_track", "incident", "incomplete", "lap_jump" 중 첫 사유
     invalid_reason: str | None
-    # 직전 랩의 전체 프레임. 랩 번호가 이어지지 않거나 첫 랩이면 ()
+    # 직전 랩의 프레임(피트 정차는 정차마다 첫·마지막 프레임만). 랩 번호가 끊기거나 첫 랩이면 ()
     lead_in: tuple[Frame, ...]
 
 

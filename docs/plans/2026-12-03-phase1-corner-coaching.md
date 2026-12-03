@@ -370,11 +370,15 @@ def measure_corner(samples: Sequence[Frame], entry_lap: int, span: CornerSpan, p
     # pct가 0.5 넘게 줄면 한 바퀴를 더하고 0.5 넘게 늘면 뺀다(출발선에서 랩 카운터와 위치가 몇 프레임 어긋나도
     # 끊기지 않음). 랩 번호는 entry_lap이 몇 번째 바퀴인지 정할 때만 쓴다(출발선에서 먼 pct 0.1~0.9 샘플의 다수결).
     # 거리는 "entry_lap의 코너 시작" 기준. 직전 코너 끝은 코너 시작에서 진행 반대 방향으로 가장 가까운 그 위치.
-    # min_speed는 코너 [start, end] 안 최저 속도. 브레이크·스로틀 시작 위치는 앞 샘플과 선형 보간.
-    # 창의 시작·끝을 샘플이 감싸지 못하거나 window_is_clean(창 + 경계 앞뒤 샘플)이 False면 None
+    # 코너 끝·직전 코너 끝도 샘플과 같은 식((바퀴 + pct) × track_length_m)으로 계산해 경계 샘플과 정확히 맞춘다.
+    # min_speed는 코너 [start, end] 안 유한한 속도의 최저값(없으면 None). 브레이크·스로틀 시작 위치는 앞 점과 선형 보간:
+    # 창 시작에서 보간한 브레이크가 이미 0.10 이상이면 창 시작. throttle_m은 교차가 [최저속 지점, 코너 끝] 안일 때만.
+    # 창의 시작·끝을 샘플이 감싸지 못하거나 window_is_clean(경계 앞뒤 샘플 사이의 원래 프레임 전부, 위치가
+    # 유한하지 않은 프레임 포함)이 False면 None
 def occurrence_samples(lap: Lap, span: CornerSpan, next_head: Sequence[Frame] = ()) -> tuple[Frame, ...]
     # lap에 진입한 코너의 samples = lap.lead_in + lap.frames + next_head
-    # next_head: 다음 랩의 머리. 출발선을 넘는 코너는 코너 끝까지, 그 밖의 코너도 창 끝이 랩 마지막 샘플 뒤면 다음 랩 첫 샘플을 넣는다
+    # next_head: 다음 랩의 머리. measure_corner와 같은 펼친 위치로 코너 끝을 처음 넘는 샘플까지만 붙인다(랩 안에서
+    # 이미 넘으면 붙이지 않음). 랩 카운터가 출발선보다 일찍 바뀌어 next_head 머리에 출발선 전 샘플이 있어도 안전
 def compare_laps(lap: Lap, ref: Lap, corners: list[CornerSpan], track_length_m: float) -> list[CornerDelta]
     # 출발선을 넘지 않는 코너만(끝이 출발선인 코너는 T4가 end≈0.0 < start로 내므로 제외 → compare_occurrence와
     # next_head로 처리). 직전 코너 끝은 corners에서 진행 반대 방향으로 가장 가까운 코너(첫 코너는 마지막 코너, 원형).
