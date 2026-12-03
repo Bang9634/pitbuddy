@@ -42,7 +42,7 @@ src/pitbuddy/
   cli.py                 argparse 하위 명령: analyze, replay, run, voices build, fixture cut
   messages.py            Message, Priority (계약 2)
   geometry.py            CornerSpan, SpeakZone, pct_in_span (analysis·speech 공용)
-  engine.py              Engine: 소스 → 분석 → 스케줄러 → 플레이어, Clock
+  engine.py              Engine, SpokenRecord, EngineStartError: 소스 → 분석 → 스케줄러 → 플레이어
   track.py               TrackFile, load_track_file, find_track_file (YAML 파일 I/O라 analysis 밖)
   telemetry/             (계약 1) 다른 pitbuddy 모듈 import 금지
     frame.py             Frame, SessionInfo
@@ -60,7 +60,7 @@ src/pitbuddy/
     templates.py         Templates, render → list[str] 조각
     voicepack.py         VoicePack, build_voice_pack, SystemTTS
     scheduler.py         Scheduler
-    player.py            Player Protocol, SoundDevicePlayer, LogPlayer
+    player.py            Player Protocol, SoundDevicePlayer, SilentPlayer
   data/
     templates/ko.yaml, en.yaml
     tracks/              트랙 파일 (Task 11)
@@ -719,11 +719,18 @@ class Engine:
 2. 모든 프레임은 먼저 `LapAligner(track_length_m=session.track_length_m).align`(`pitbuddy.telemetry.align`)을 거친다(트랙 길이는 필수로 넘긴다 — 출발선 근처 견인 판정에 쓴다). `analyze`도 같다. 이후 모든 단계는 보정된 lap을 쓴다.
 3. 트랙 파일이 없으면 엔진의 `LapSplitter`로 **첫 유효 랩**을 찾는다. 그 랩을 반환한 `feed` 호출에서 splitter는 이미 새 랩 첫 프레임을 저장했으므로, **그 splitter 객체와 첫 유효 랩을 그대로** `Coach(..., seed=, splitter=)`에 넘기고 그 프레임을 Coach에 다시 넣지 않는다. 코너·zone은 그 랩에서 `segment_corners`·`derive_speak_zones`(`session.track_length_m`)로 정해 세션 끝까지 고정. 프레임을 처음부터 쌓지 않는다.
 4. 프레임마다 먼저: 재생 중이고 차가 코너 구간에 들어갔으면 **분석보다 먼저** `Player.stop`(마지막 안전장치, `forced_stop=True` 기록). 그다음 `Coach.feed` → `Scheduler.submit`. 그리고 **모든 프레임에서** `Scheduler.tick(frame, busy=player.busy(t) or 현재 위치가 코너 구간)`을 부른다(큐 갱신·폐기·재지정은 코너 안에서도 일어나고, 재생 시작만 막힌다). Utterance가 나오면 `VoicePack.assemble`(세션 시작 때 모든 조각을 미리 적재) → `Player.play` → `Coach.mark_spoken(message)`(T6에서 정의. 고른 조언 중 실제로 재생된 것만 반복 억제에 센다).
-5. 소스가 끝나면 `Player.close` 후 세션 상태를 모두 버린다.
+5. 소스가 끝나면 `Coach.finish`(평가 기록 마무리, 낸 메시지는 버림)와 `Player.close` 후 세션 상태(대기열 등)를 버린다. `coach`·`records`는 결과로 남긴다. 재생 도중 소스가 끝나면 그 기록은 마지막 프레임에서 닫고 `forced_stop=False`(코너 중단이 아님).
 
-성능: 60Hz 틱 예산(≈16.7ms) 안에서 동작해야 한다. 음성 조각은 세션 준비 단계에서 모두 적재·검증한다. 엔진을 통한 프레임 처리 시간(재생·페이싱 끔)을 재서 가장 긴 랩 경계·출발선 코너 평가 틱을 확인하고(긴 합성 랩), 예산을 넘으면 비교용 펼친 위치를 재사용하도록 compare를 최적화하거나 분석을 별도 스레드로 옮긴다(결과 메시지는 최신 위치로 다시 자격 판정).
+구현 메모(T10에서 정함):
+- 시작 오류는 `EngineStartError`: 음성 팩 폴더들에 그 언어의 조각이 하나도 없음(없는 폴더·빈 폴더 포함), 이 세션의 트랙 파일이 잘못됨. 일부 조각만 없으면 경고 한 번(그 조각이 든 대사만 건너뜀, Review Focus 5). 조각은 `VoicePack.preload`로 시작 때 모두 읽는다.
+- 첫 유효 랩(seed)은 그 랩을 끝낸 프레임의 랩 번호가 `lap.number + 1`일 때만 인정한다(리셋으로 끊긴 랩 제외). `analyze`도 같다.
+- 위치가 NaN인 프레임은 재생을 시작하지 않는다(`busy`에 포함). 코너 안 판정·강제 중단은 엔진이 쓰는 코너(트랙 파일 또는 seed에서 자동 분할) 기준.
+- 자연 종료 기록: 플레이어가 busy가 아니게 된 첫 프레임에서 닫는다. 끝 시각 = min(시작 + 길이, 그 프레임 시각), 끝 진행도는 직전 프레임과 그 프레임 사이 보간. 강제 중단은 그 프레임의 시각·진행도 그대로.
+- 출발선 통과가 정상이 아닌 랩(통과를 감싼 두 샘플 사이에서 랩 카운터가 0·+1이 아니거나 한 틱 이동이 150m/s보다 빠름: 리셋·견인, 또는 통과를 기다리는 중 피트 진입·스트림 끝)은 마지막−첫 프레임을 랩타임으로 기록하되 레퍼런스 후보가 아니다(`crossing_lap_time(..., track_length_m)`가 None). 레퍼런스가 된 랩도 보고용으로 늦게 끝나는 코너 델타를 예전 레퍼런스와 비교해 붙인다(메시지 없음). seed 다음 랩이 끝나기 전에 스트림이 끝나면 `finish`에서 지금까지의 다음 랩 샘플로 seed 랩타임을 보간한다.
 
-`pitbuddy replay FILE [--lang ko] [--voices DIR]... [--fast]`: 기본은 실시간 속도로 소리 재생. `--fast`는 sleep 없이 LogPlayer로 돌려 발화 기록 표를 출력.
+성능: 60Hz 틱 예산(≈16.7ms) 안에서 동작해야 한다. 음성 조각은 세션 준비 단계에서 모두 적재·검증한다. 엔진을 통한 프레임 처리 시간(재생·페이싱 끔)을 재서 가장 긴 랩 경계·출발선 코너 평가 틱을 확인하고(긴 합성 랩), 예산을 넘으면 비교용 펼친 위치를 재사용하도록 compare를 최적화하거나 분석을 별도 스레드로 옮긴다(결과 메시지는 최신 위치로 다시 자격 판정). T10에서는 compare 최적화(`compare.Unrolled`: 랩을 한 번 펼쳐 모든 코너가 재사용, 프레임 묶음별 배열 재사용, 이분 탐색)로 처리했다. 시간 예산 테스트는 기기 속도에 따라 흔들리므로 `perf` 마커로 기본 실행·CI에서 빼고 `uv run pytest -m perf -s`로 돌린다.
+
+`pitbuddy replay FILE [--lang ko] [--voices DIR]... [--track-dir DIR] [--max-per-lap N] [--fast]`: 기본은 실시간 속도로 소리 재생(SoundDevicePlayer, pace). `--fast`는 sleep 없이 SilentPlayer로 돌린다. 두 경우 모두 끝에 발화 기록 표를 출력. `--voices` 생략 시 `voices/<lang>`. 팩이 없으면 종료 코드 1과 안내(무음 세션은 0). `--track-dir`·`--max-per-lap`은 `analyze`와 같다.
 
 - [ ] **Step 1: 실패하는 수용 테스트** (합성 세션: 기준 랩 2개 → 코너별로 **서로 다른 손실**을 넣은 랩들 → 마지막에 평가를 닫고 재생까지 관찰할 정상 후속 랩 2개. 기대값은 합성 생성 조건에서 독립적으로 정한다)
 
@@ -740,7 +747,7 @@ def test_counter_skew_session():           # 랩 카운터를 ±2프레임 어�
 def test_first_valid_lap_becomes_reference(): # 트랙 파일 없는 세션: Coach.reference.number == 첫 유효 랩 번호(2), 이후 더 빠른 랩이 없으면
 def test_no_new_playback_inside_corner():  # 메모리에서 코너와 겹치는 zone을 주입(파일 로더는 이를 거부하므로) → 코너 안에서 시작된 발화 0
 def test_missing_voice_pack_is_error():    # 팩 폴더가 없으면 시작 오류
-def test_tick_budget():                    # 긴 합성 랩(8분)에서 엔진 프레임 처리의 최장 틱(랩 경계 포함) 측정·보고(예산 초과 시 실패)
+def test_tick_budget():                    # @pytest.mark.perf(기본 제외). 긴 합성 랩(8분)에서 엔진 프레임 처리의 최장 틱(랩 경계 포함) 측정·보고(예산 초과 시 실패)
 def test_replay_fast_cli(tmp_path, capsys):  # 종료코드 0, 출력에 발화 표
 def test_selected_but_unplayed_not_suppressed(): # 스케줄러가 재생하지 못한 조언은 다음 랩 반복 억제에 세지 않음
 ```
